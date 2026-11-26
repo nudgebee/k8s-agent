@@ -38,9 +38,10 @@
 //	  }]
 //	}
 //
-// where response_dict carries the input params + `type` + `response` (stdout
-// of the pod) + `exit_code` (the script's exit status, when the pod reports
-// one). The single JsonBlock-in-Finding shape is what callers parse.
+// where response_dict carries the namespace, pod name, image, command and
+// secret it ran with + `type` + `response` (stdout of the pod) + `exit_code`
+// (the script's exit status, when the pod reports one). The script's
+// environment is not echoed back. The single JsonBlock-in-Finding shape is what callers parse.
 package podrunner
 
 import (
@@ -227,24 +228,24 @@ func (r *Runner) run(ctx context.Context, params map[string]any, image, command,
 
 	cmName := fmt.Sprintf("nb-script-%s", shortUUID())
 	if err := r.createConfigMap(ctx, namespace, cmName, encodedForCM); err != nil {
-		return r.failure(params, namespace, podName, image, command, secret,
+		return r.failure(namespace, podName, image, command, secret,
 			fmt.Sprintf("create configmap: %v", err))
 	}
 	defer r.deleteConfigMap(namespace, cmName)
 
 	if err := r.createPod(ctx, namespace, podName, image, cmName, secret, serviceAccount, mountToken, envVars); err != nil {
-		return r.failure(params, namespace, podName, image, command, secret,
+		return r.failure(namespace, podName, image, command, secret,
 			fmt.Sprintf("create pod: %v", err))
 	}
 	defer r.deletePod(namespace, podName)
 
 	logs, exitCode, waitErr := r.waitAndReadLogs(ctx, namespace, podName, time.Duration(waitMinutes)*time.Minute)
 	if waitErr != nil {
-		return r.failure(params, namespace, podName, image, command, secret,
+		return r.failure(namespace, podName, image, command, secret,
 			waitErr.Error())
 	}
 
-	return r.success(params, namespace, podName, image, command, secret, logs, exitCode)
+	return r.success(namespace, podName, image, command, secret, logs, exitCode)
 }
 
 func (r *Runner) createConfigMap(ctx context.Context, ns, name, b64Script string) error {
@@ -418,18 +419,18 @@ func detectUnrecoverable(pod *corev1.Pod) string {
 	return ""
 }
 
-func (r *Runner) success(params map[string]any, ns, pod, image, command, secret, logs string, exitCode *int32) map[string]any {
-	return r.respond(params, ns, pod, image, command, secret, logs, "", exitCode)
+func (r *Runner) success(ns, pod, image, command, secret, logs string, exitCode *int32) map[string]any {
+	return r.respond(ns, pod, image, command, secret, logs, "", exitCode)
 }
 
-func (r *Runner) failure(params map[string]any, ns, pod, image, command, secret, errMsg string) map[string]any {
-	return r.respond(params, ns, pod, image, command, secret, "", errMsg, nil)
+func (r *Runner) failure(ns, pod, image, command, secret, errMsg string) map[string]any {
+	return r.respond(ns, pod, image, command, secret, "", errMsg, nil)
 }
 
 // respond builds the Finding-shaped response wrapping a single JsonBlock
 // whose data is the JSON-encoded responseDict. api-server's
 // relay.CommandExecutor parses out response_dict["response"] as the stdout.
-func (r *Runner) respond(params map[string]any, ns, pod, image, command, secret, logs, errMsg string, exitCode *int32) map[string]any {
+func (r *Runner) respond(ns, pod, image, command, secret, logs, errMsg string, exitCode *int32) map[string]any {
 	responseDict := map[string]any{
 		"type":      "pod_script_run_enricher",
 		"namespace": ns,
@@ -438,16 +439,6 @@ func (r *Runner) respond(params map[string]any, ns, pod, image, command, secret,
 		"command":   command,
 		"secret":    secret,
 		"response":  logs,
-	}
-	// Pass through fields api-server callers also expect to see echoed.
-	if v, ok := params["env_from_secret_keys"]; ok {
-		responseDict["env_from_secret_keys"] = v
-	}
-	if v, ok := params["env_variables"]; ok {
-		responseDict["env_variables"] = v
-	}
-	if v, ok := params["wait_threshold"]; ok {
-		responseDict["wait_threshold"] = v
 	}
 	// The script's exit status, so a caller can tell a script that failed
 	// from one that succeeded: both finish the pod and both have logs.
