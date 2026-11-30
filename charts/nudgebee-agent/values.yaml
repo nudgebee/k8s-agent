@@ -656,7 +656,7 @@ opentelemetry-collector:
   enabled: true
   image:
     repository: ghcr.io/nudgebee/opentelemetry-collector-contrib
-    tag: 0.164.0-nb1
+    tag: 0.164.0-nb2
   # Inherit name overrides from parent chart
   nameOverride: ""
   fullnameOverride: ""
@@ -894,7 +894,7 @@ clickhouse:
   image:
     registry: ghcr.io
     repository: nudgebee/clickhouse
-    tag: 26.10.4-ubi9-nb-1
+    tag: 26.10.4-ubi9-nb-2
     # Secrets for pulling the image from a private registry, as secret names
     # or {name: ...} entries. Used by the ClickHouse pod and the schema job.
     pullSecrets: []
