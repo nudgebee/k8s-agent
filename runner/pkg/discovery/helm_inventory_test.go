@@ -232,3 +232,14 @@ func TestTruncateUTF8(t *testing.T) {
 		t.Errorf("short string changed: %q", got)
 	}
 }
+
+func TestPodImagesIncludesEveryContainerKind(t *testing.T) {
+	spec := corev1.PodSpec{
+		InitContainers:      []corev1.Container{{Image: "init:1"}},
+		Containers:          []corev1.Container{{Image: "app:1"}},
+		EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Image: "debug:1"}}},
+	}
+	if got := podImages(spec); !reflect.DeepEqual(got, []string{"init:1", "app:1", "debug:1"}) {
+		t.Errorf("podImages = %v", got)
+	}
+}

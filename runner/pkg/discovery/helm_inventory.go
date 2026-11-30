@@ -226,6 +226,12 @@ func podImages(spec corev1.PodSpec) []string {
 			}
 		}
 	}
+	// Same kinds as the manifest path (collectImages).
+	for _, c := range spec.EphemeralContainers {
+		if c.Image != "" {
+			out = append(out, c.Image)
+		}
+	}
 	return out
 }
 
