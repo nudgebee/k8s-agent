@@ -690,11 +690,12 @@ opentelemetry-collector:
   # until ClickHouse was up. It waits for the host and port of
   # config.exporters.clickhouse.endpoint (the subchart fills in the {{ }}),
   # without a time limit, and does not wait when that exporter is gone. The
-  # image is the base of the runner's image. Helm replaces lists: an override
+  # image is Red Hat's ubi-micro. Pin it by tag: Red Hat's chart check does not
+  # recognise the digest of a multi-arch image. Helm replaces lists: an override
   # of initContainers drops this one unless it repeats it.
   initContainers:
     - name: wait-for-clickhouse
-      image: registry.access.redhat.com/ubi9/ubi-micro@sha256:dbd325b96bcd432dd42816d31412bdf1dc0fb973b79ed310344bc23c76c068db
+      image: registry.access.redhat.com/ubi9/ubi-micro:9.9-1794478307
       imagePullPolicy: IfNotPresent
       env:
         - name: CLICKHOUSE_ENDPOINT
