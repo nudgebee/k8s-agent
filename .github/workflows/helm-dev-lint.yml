@@ -457,22 +457,31 @@ jobs:
       # The collector exits when its clickhouse exporters cannot create their
       # tables, so it crash-looped whenever it started before ClickHouse. Its
       # wait-for-clickhouse init container holds it back, and must get the
-      # exporter's endpoint, including one an operator overrides.
+      # exporter's endpoint, including one an operator overrides, and the image
+      # of global.clickhouseWaitImage, so that a mirror needs only that value.
       - name: Assert the collector waits for ClickHouse
         run: |
-          endpoint() {
-            helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "$@" | python3 -c '
+          wait_container() {
+            helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "${@:2}" | python3 -c '
           import sys, yaml
           docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
           dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
           init = [c for c in dep["spec"]["template"]["spec"].get("initContainers") or [] if c["name"] == "wait-for-clickhouse"]
           assert len(init) == 1, "no wait-for-clickhouse init container"
-          print(next(e["value"] for e in init[0]["env"] if e["name"] == "CLICKHOUSE_ENDPOINT"))'
+          if sys.argv[1] == "image":
+              print(init[0]["image"])
+          else:
+              print(next(e["value"] for e in init[0]["env"] if e["name"] == "CLICKHOUSE_ENDPOINT"))' "$1"
           }
           fail() { echo "$*"; exit 1; }
-          case "$(endpoint)" in tcp://nudgebee-agent-clickhouse:9000\?*) ;; *) fail "default: endpoint not filled in";; esac
-          [ "$(endpoint --set 'opentelemetry-collector.config.exporters.clickhouse.endpoint=tcp://ch.example.com:9440')" = "tcp://ch.example.com:9440" ] \
+          case "$(wait_container endpoint)" in tcp://nudgebee-agent-clickhouse:9000\?*) ;; *) fail "default: endpoint not filled in";; esac
+          [ "$(wait_container endpoint --set 'opentelemetry-collector.config.exporters.clickhouse.endpoint=tcp://ch.example.com:9440')" = "tcp://ch.example.com:9440" ] \
             || fail "overridden endpoint not used"
+          default_image="$(yq '.global.clickhouseWaitImage' charts/nudgebee-agent/values.yaml)"
+          [ -n "$default_image" ] && [ "$(wait_container image)" = "$default_image" ] \
+            || fail "default: image is not global.clickhouseWaitImage"
+          [ "$(wait_container image --set global.clickhouseWaitImage=mirror.example.com/ubi9/ubi-micro:9.9)" = "mirror.example.com/ubi9/ubi-micro:9.9" ] \
+            || fail "overridden image not used"
           echo 'ok: collector waits for ClickHouse'
 
       # logs.collection is the one switch for where container logs go. node-agent
