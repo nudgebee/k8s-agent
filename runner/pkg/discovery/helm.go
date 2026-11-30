@@ -55,6 +55,39 @@ type helmReleaseEnvelope struct {
 	} `json:"chart"`
 }
 
+// helmReleaseDetail is the larger subset list_helm_releases reads. It is kept
+// apart from helmReleaseEnvelope so the discovery informer, which decodes
+// every Helm Secret on every change, does not unmarshal the manifest.
+type helmReleaseDetail struct {
+	Name      string `json:"name"`
+	Namespace string `json:"namespace"`
+	Version   int    `json:"version"`
+	Info      struct {
+		Status       string `json:"status"`
+		LastDeployed string `json:"last_deployed"`
+	} `json:"info"`
+	Chart struct {
+		Metadata struct {
+			Name         string            `json:"name"`
+			Version      string            `json:"version"`
+			AppVersion   string            `json:"appVersion"`
+			KubeVersion  string            `json:"kubeVersion"`
+			Home         string            `json:"home"`
+			Sources      []string          `json:"sources"`
+			Deprecated   bool              `json:"deprecated"`
+			Annotations  map[string]string `json:"annotations"`
+			Dependencies []struct {
+				Name       string `json:"name"`
+				Version    string `json:"version"`
+				Repository string `json:"repository"`
+			} `json:"dependencies"`
+		} `json:"metadata"`
+	} `json:"chart"`
+	// Manifest is read in the agent for image references only; it is never
+	// part of any output.
+	Manifest string `json:"manifest"`
+}
+
 // convertHelmReleaseSecret turns a "owner=helm" Secret into the wire shape
 // the collector consumes (HelmRelease model). Returns ok=false if the
 // secret is not a Helm release or can't be decoded.
@@ -101,6 +134,16 @@ func convertHelmReleaseSecret(obj any) (any, bool) {
 //
 // We try both.
 func decodeHelmRelease(raw []byte) (*helmReleaseEnvelope, error) {
+	var env helmReleaseEnvelope
+	if err := decodeHelmReleaseInto(raw, &env); err != nil {
+		return nil, err
+	}
+	return &env, nil
+}
+
+// decodeHelmReleaseInto unwraps a release blob into v, which names only the
+// fields the caller reads.
+func decodeHelmReleaseInto(raw []byte, v any) error {
 	// First decode: Helm wraps with an extra base64 layer.
 	decoded, err := base64.StdEncoding.DecodeString(string(raw))
 	if err != nil {
@@ -110,17 +153,16 @@ func decodeHelmRelease(raw []byte) (*helmReleaseEnvelope, error) {
 	// Second: gunzip.
 	gz, err := gzip.NewReader(bytes.NewReader(decoded))
 	if err != nil {
-		return nil, fmt.Errorf("gzip: %w", err)
+		return fmt.Errorf("gzip: %w", err)
 	}
 	defer func() { _ = gz.Close() }()
 	plain, err := io.ReadAll(gz)
 	if err != nil {
-		return nil, fmt.Errorf("gunzip: %w", err)
+		return fmt.Errorf("gunzip: %w", err)
 	}
-	// Third: parse JSON (we only care about a subset).
-	var env helmReleaseEnvelope
-	if err := json.Unmarshal(plain, &env); err != nil {
-		return nil, fmt.Errorf("json: %w", err)
+	// Third: parse JSON (only the fields v names).
+	if err := json.Unmarshal(plain, v); err != nil {
+		return fmt.Errorf("json: %w", err)
 	}
-	return &env, nil
+	return nil
 }

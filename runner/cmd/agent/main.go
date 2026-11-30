@@ -620,11 +620,16 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// list_helm_releases decodes Helm release Secrets here and returns chart
 		// metadata only — the release values and manifests stay in the cluster.
 		// Needs the cluster-wide secrets list that runner.helmReleaseDiscovery
-		// grants; without it the call returns ErrHelmReleaseDiscoveryDisabled.
+		// grants; without it the call returns ErrHelmReleaseDiscoveryDisabled,
+		// unless the caller passes labels_fallback=true, in which case the
+		// releases are derived from object labels instead (source "labels").
 		if typedKube != nil {
 			handlers["list_helm_releases"] = func(ctx context.Context, p map[string]any) (any, error) {
 				ns, _ := p["namespace"].(string)
 				rels, err := discovery.ListHelmReleases(ctx, rd.Typed, ns)
+				if errors.Is(err, discovery.ErrHelmReleaseDiscoveryDisabled) && truthy(p["labels_fallback"]) {
+					rels, err = discovery.ListHelmReleasesFromLabels(ctx, rd.Typed, ns)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -2030,4 +2035,16 @@ func sortedNames[V any](m map[string]V) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// truthy reads a boolean action parameter sent as a JSON boolean or as the
+// string "true".
+func truthy(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return strings.EqualFold(strings.TrimSpace(t), "true")
+	}
+	return false
 }
