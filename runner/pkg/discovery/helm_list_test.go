@@ -63,8 +63,8 @@ func TestListHelmReleases_LatestRevisionMetadataOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []HelmReleaseMeta{
-		{Name: "api", Namespace: "app", Revision: 1, Status: "failed", ChartName: "api", ChartVersion: "1.1.0", AppVersion: "2.0", KubeVersion: ">=1.25.0-0", LastDeployed: "2026-11-01T00:00:00Z"},
-		{Name: "loki", Namespace: "monitoring", Revision: 3, Status: "deployed", ChartName: "loki", ChartVersion: "1.3.0", AppVersion: "2.0", KubeVersion: ">=1.25.0-0", LastDeployed: "2026-11-01T00:00:00Z"},
+		{Name: "api", Namespace: "app", Revision: 1, Status: "failed", ChartName: "api", ChartVersion: "1.1.0", AppVersion: "2.0", KubeVersion: ">=1.25.0-0", LastDeployed: "2026-11-01T00:00:00Z", Source: "secrets"},
+		{Name: "loki", Namespace: "monitoring", Revision: 3, Status: "deployed", ChartName: "loki", ChartVersion: "1.3.0", AppVersion: "2.0", KubeVersion: ">=1.25.0-0", LastDeployed: "2026-11-01T00:00:00Z", Source: "secrets"},
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("got  %+v\nwant %+v", got, want)
