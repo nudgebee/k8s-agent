@@ -50,6 +50,14 @@ data:
                 - source_labels: [__meta_kubernetes_pod_phase]
                   regex: Pending|Succeeded|Failed|Completed
                   action: drop
+              # The DNS latency histogram's buckets: one series per bucket for
+              # every container and queried domain, most of the table, and
+              # nothing reads them (the service map's DNS latency uses _sum and
+              # _count). The histogram keeps _sum, _count and its +Inf bucket.
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: container_dns_requests_duration_seconds_total_bucket
+                  action: drop
     processors:
       # Only the metrics the service map reads (runner/pkg/servicemap/queries.go).
       filter/node_agent_ts:

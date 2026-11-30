@@ -402,6 +402,10 @@ jobs:
           assert exp["headers"]["X-ClickHouse-User"] == "default", exp
           p = ts["service"]["pipelines"]["metrics/node_agent_ts"]
           assert p["processors"][0] == "memory_limiter", p
+          # The DNS latency buckets are dropped at scrape (nothing reads them,
+          # and they were most of the table); _sum and _count stay.
+          relabel = ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"][0]["metric_relabel_configs"]
+          assert {"source_labels": ["__name__"], "regex": "container_dns_requests_duration_seconds_total_bucket", "action": "drop"} in relabel, relabel
           dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
           c = dep["spec"]["template"]["spec"]["containers"][0]
           assert "--config=/conf/nudgebee/timeseries.yaml" in c["args"], c["args"]
