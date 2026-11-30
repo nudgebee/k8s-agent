@@ -8,8 +8,10 @@
       "type": "object",
       "properties": {
         "storageClass": { "type": ["string", "null"], "description": "StorageClass for the volumes this chart creates. \"\" uses the cluster default." },
-        "imagePullSecrets": { "type": ["array", "null"], "description": "Pull secrets added to every pod." }
-      }
+        "imagePullSecrets": { "type": ["array", "null"], "description": "Pull secrets added to every pod." },
+        "clickhouseWaitImage": { "type": "string", "minLength": 1, "description": "Image of the collector's wait-for-clickhouse init container." }
+      },
+      "required": ["clickhouseWaitImage"]
     },
     "enablePrometheusStack": { "type": "boolean" },
     "enableServiceMonitors": { "type": "boolean" },
