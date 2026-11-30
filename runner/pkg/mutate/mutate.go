@@ -1,7 +1,8 @@
 // Package mutate implements the mutating Group-D actions: delete_pod,
 // delete_job, cordon, uncordon, rollout_restart, and AlertManager silence
-// CRUD. Each one mutates customer cluster state; all of them MUST be served
-// behind RSA partial-keys auth in production (NOT light-action).
+// CRUD. Each one mutates customer cluster state; all of them need a valid
+// relay signature (NOT light-action), except the two alert-rule light actions
+// on an agent without the relay key.
 //
 // Remediation/apply actions delivered via the agent_task poller (trusted, not
 // lightActions): replica_rightsizing (scale), rightsize_pvc (expand;
@@ -47,8 +48,15 @@ type Mutator struct {
 	Namespace string
 
 	// dynamic is the dynamic client used for CRD operations like
-	// PrometheusRule. Set via SetDynamic.
+	// PrometheusRule. Set via SetDynamic. With split identities it is the
+	// writer's client.
 	dynamic dynamic.Interface
+
+	// ownDynamic (the runner's own client) serves PrometheusRules in the
+	// agent's namespace, which are agent housekeeping, not a change to the
+	// customer's cluster; readDynamic serves reads (the Prometheus selector
+	// lookup). Both nil = use dynamic (one identity). Set via SetIdentityDynamics.
+	ownDynamic, readDynamic dynamic.Interface
 
 	// exec runs commands inside pods (SPDY). Required only by the
 	// rightsize_pvc downsize migration's data-mover pod. Set via SetExec;

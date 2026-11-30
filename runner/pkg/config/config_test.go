@@ -80,6 +80,7 @@ func TestFromEnv_ReadsAllFields(t *testing.T) {
 		GetResourceMaxBytes:            64 << 20,
 		GetResourceUnscopedConcurrency: 2,
 		PodExecEnabled:                 true,
+		WriteActionsRequireSignature:   true,
 		ScannerNamespace:               "nudgebee-agent", // applied as default even when SCANNER_NAMESPACE unset
 		// Pull-secret copy is on unless SCANNER_AUTO_COPY_PULL_SECRETS says
 		// otherwise: without it, a private image whose node-local copy is gone
@@ -88,10 +89,14 @@ func TestFromEnv_ReadsAllFields(t *testing.T) {
 		// ClickHouse defaults: enabled, port 8123, db "default" — so the
 		// chart's existing CH config (CLICKHOUSE_HOST in runner-secret)
 		// just works.
-		ClickHouseEnabled: true,
-		ClickHousePort:    8123,
-		ClickHouseDB:      "default",
-		ServiceMapSource:  "prometheus",
+		ClickHouseEnabled:   true,
+		ClickHousePort:      8123,
+		ClickHouseDB:        "default",
+		ServiceMapSource:    "prometheus",
+		ServiceMapInventory: "prometheus",
+
+		PrometheusDiscoveryEnabled: true,
+
 		// The logs check falls back to otel_logs in that database.
 		ClickHouseLogsDatabase: "default",
 		ClickHouseLogsTable:    "otel_logs",
@@ -142,7 +147,7 @@ func TestFromEnv_DefaultsWhenOptionalMissing(t *testing.T) {
 		t.Error("ScannersEnabled default should be false (needs SCANNER_SERVICE_ACCOUNT)")
 	}
 	if c.MutateEnabled {
-		t.Error("MutateEnabled default should be false (needs RSA_PRIVATE_KEY_PATH)")
+		t.Error("MutateEnabled default should be false")
 	}
 	if c.GCPEnabled {
 		t.Error("GCPEnabled default should be false (needs GCP_PROJECT_ID + ADC)")
@@ -392,5 +397,51 @@ func TestFromEnv_K8sWatchScope(t *testing.T) {
 	t.Setenv("K8S_WATCH_KINDS", "")
 	if c, _ = FromEnv(); c.K8sWatchKinds == nil || len(c.K8sWatchKinds) != 0 {
 		t.Errorf("set but empty = %v; want an empty, non-nil list", c.K8sWatchKinds)
+	}
+}
+
+func TestFromEnv_PrometheusDiscoveryEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		want      bool
+	}{
+		{"unset keeps discovery on", "", true},
+		{"false turns it off", "false", false},
+		{"true keeps it on", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
+			t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
+			t.Setenv("PROMETHEUS_DISCOVERY_ENABLED", tc.env)
+			c, err := FromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.PrometheusDiscoveryEnabled != tc.want {
+				t.Errorf("PrometheusDiscoveryEnabled = %v; want %v", c.PrometheusDiscoveryEnabled, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseK8sWatchCustomResources(t *testing.T) {
+	got, err := ParseK8sWatchCustomResources(`[{"group":"cert-manager.io","resource":"certificates"},{"group":"a.io","resource":"things","version":"v2","diffPaths":["spec","config"]}]`)
+	if err != nil || len(got) != 2 || got[1].Version != "v2" || len(got[1].DiffPaths) != 2 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	if got, err := ParseK8sWatchCustomResources("  "); got != nil || err != nil {
+		t.Errorf("empty = no entries, got %+v, %v", got, err)
+	}
+	for _, bad := range []string{
+		`{"group":"a.io"}`,                 // not a list
+		`[{"group":"","resource":"x"}]`,    // no group
+		`[{"group":"a.io","resource":""}]`, // no resource
+		`[{"group":"a.io","resource":"x","diffPaths":["metadata"]}]`,
+		`[{"group":"a.io","resource":"x","diffPaths":["spec.foo"]}]`,
+		`[{"group":"a.io","resource":"x","diffPaths":[""]}]`,
+	} {
+		if got, err := ParseK8sWatchCustomResources(bad); err == nil || got != nil {
+			t.Errorf("%s: want an error and no entries, got %+v, %v", bad, got, err)
+		}
 	}
 }

@@ -28,7 +28,7 @@ jobs:
           helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
           helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
 
-      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.14.0
 
@@ -218,6 +218,56 @@ jobs:
           expect Job nudgebee-agent-ch-schema-upgrade ci-map,ci-plain,ci-global
           echo 'ok: every pod carries its own and the global pull secrets'
 
+      # Red Hat's chart check installs under a random release name. The
+      # collector (both exporters, its wait for ClickHouse and its password)
+      # must follow it to the ClickHouse Service and Secret, and a renamed
+      # ClickHouse must fail the render until the collector is set to match.
+      - name: Assert the collector follows the release name to ClickHouse
+        run: |
+          cat > /tmp/check-collector.py <<'EOF'
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          clickhouse = lambda kind: [d for d in docs if d["kind"] == kind and d["metadata"].get("labels", {}).get("app.kubernetes.io/component") == "clickhouse"]
+          host = next(d["metadata"]["name"] for d in clickhouse("Service") if d["spec"].get("clusterIP") != "None")
+          secret = sys.argv[1] if len(sys.argv) > 1 else clickhouse("Secret")[0]["metadata"]["name"]
+          pod = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("opentelemetry-collector"))["spec"]["template"]["spec"]
+          env = lambda c, name: next(e for e in c["env"] if e["name"] == name)
+          ref = env(pod["containers"][0], "CLICKHOUSE_PASSWORD")["valueFrom"]["secretKeyRef"]
+          assert ref["name"] == secret, (ref, secret)
+          relay = next(yaml.safe_load(d["data"]["relay"]) for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))
+          endpoints = [relay["exporters"][e]["endpoint"] for e in ("clickhouse", "clickhouse/logs")]
+          endpoints += [env(c, "CLICKHOUSE_ENDPOINT")["value"] for c in pod["initContainers"] if c["name"] == "wait-for-clickhouse"]
+          assert len(endpoints) == 3, endpoints
+          for endpoint in endpoints:
+              assert endpoint.split("//")[1].split(":")[0] == host, (endpoint, host)
+          EOF
+          render() { helm template "$1" charts/nudgebee-agent --namespace ci "${@:2}"; }
+          for release in nudgebee-agent other-name my-clickhouse-agent; do
+            render "$release" | python3 /tmp/check-collector.py
+          done
+
+          for rename in fullnameOverride=mych nameOverride=ch auth.existingSecret=mine; do
+            if out="$(render other-name --set clickhouse.$rename 2>&1)"; then
+              echo "clickhouse.$rename rendered with the collector left on the defaults"; exit 1
+            fi
+            grep -q 'the collector still' <<<"$out" || { echo "$out"; exit 1; }
+          done
+          if out="$(render other-name --set clickhouse.auth.existingSecret=mine --set clickhouse.auth.existingSecretKey=pw \
+              --set 'opentelemetry-collector.extraEnvs[0].name=CLICKHOUSE_PASSWORD' \
+              --set 'opentelemetry-collector.extraEnvs[0].valueFrom.secretKeyRef.name=mine' \
+              --set 'opentelemetry-collector.extraEnvs[0].valueFrom.secretKeyRef.key=admin-password' 2>&1)"; then
+            echo "a wrong Secret key rendered"; exit 1
+          fi
+          grep -q 'but the collector reads key' <<<"$out" || { echo "$out"; exit 1; }
+
+          render other-name --set clickhouse.fullnameOverride=mych \
+            --set 'opentelemetry-collector.extraEnvs[0].name=CLICKHOUSE_PASSWORD' \
+            --set 'opentelemetry-collector.extraEnvs[0].valueFrom.secretKeyRef.name=mych' \
+            --set 'opentelemetry-collector.extraEnvs[0].valueFrom.secretKeyRef.key=admin-password' \
+            --set 'opentelemetry-collector.config.exporters.clickhouse.endpoint=tcp://mych:9000' \
+            | python3 /tmp/check-collector.py
+          echo 'ok: the collector points at the ClickHouse of its own release'
+
       # The runner's ClickHouse logs check must look where the bundled exporter
       # writes. With the collector off nothing is set and the runner falls back
       # to otel_logs in CLICKHOUSE_DB; an operator's own env var wins.
@@ -320,6 +370,120 @@ jobs:
           # A per-query cap above the per-user one is refused, not rendered.
           if render --set clickhouse.reader.maxMemoryUsage=2000000000 >/dev/null 2>&1; then fail "per-query cap above per-user cap: rendered"; fi
           echo 'ok: query_data reads through the read-only ClickHouse user'
+
+      # clickhouse.timeseries (off by default) adds the node-agent TimeSeries
+      # table: ClickHouse's /prometheus/api/v1 handler, the Job that creates
+      # the table, and the collector pipeline in its second config file. Off,
+      # or with no bundled ClickHouse, none of it renders and the collector's
+      # second file is empty.
+      - name: Assert clickhouse.timeseries
+        run: |
+          render() { helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "$@"; }
+          check() {
+            python3 -c '
+          import sys, yaml
+          want_on = sys.argv[1] == "on"
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          def find(kind, name):
+              return next((d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name), None)
+          ch = find("ConfigMap", "nudgebee-agent-clickhouse")
+          users = find("ConfigMap", "nudgebee-agent-clickhouse-users")
+          job = find("Job", "nudgebee-agent-ch-timeseries-table")
+          role = find("RoleBinding", "nudgebee-agent-collector-timeseries")
+          col = find("ConfigMap", "nudgebee-agent-collector-timeseries")
+          ts = yaml.safe_load(col["data"]["timeseries.yaml"]) if col else None
+          if not want_on:
+              assert ch is None or "20_timeseries.xml" not in ch["data"], "handler rendered"
+              assert users is None or not any("enable_time_series_aggregate_functions" in v for v in users["data"].values()), "preview setting rendered"
+              assert job is None and role is None, "Job or RoleBinding rendered"
+              assert col is None or ts == {}, ts
+              sys.exit(0)
+          xml = ch["data"]["20_timeseries.xml"]
+          for want in ("<url_prefix>/prometheus/api/v1</url_prefix>", "<type>prometheus_api_v1</type>", "<table>node_agent_ts</table>", "<defaults/>"):
+              assert want in xml, want
+          assert "<enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>" in users["data"]["20_timeseries_profile.xml"]
+          assert job["metadata"]["annotations"]["helm.sh/hook"] == "post-install,post-upgrade"
+          script = job["spec"]["template"]["spec"]["containers"][0]["command"][-1]
+          for want in ("CREATE TABLE IF NOT EXISTS default.node_agent_ts ENGINE = TimeSeries", "PARTITION BY toDate(timestamp)", "INTERVAL 7 DAY", "ttl_only_drop_parts = 1"):
+              assert want in script, want
+          assert role["subjects"][0]["name"] == "nudgebee-agent-opentelemetry-collector", role["subjects"]
+          exp = ts["exporters"]["prometheus_remote_write/clickhouse_ts"]
+          assert exp["endpoint"] == "http://nudgebee-agent-clickhouse:8123/prometheus/api/v1/write", exp
+          assert exp["headers"]["X-ClickHouse-User"] == "default", exp
+          p = ts["service"]["pipelines"]["metrics/node_agent_ts"]
+          assert p["processors"][0] == "memory_limiter", p
+          dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
+          c = dep["spec"]["template"]["spec"]["containers"][0]
+          assert "--config=/conf/nudgebee/timeseries.yaml" in c["args"], c["args"]
+          ' "$1"
+          }
+          fail() { echo "$*"; exit 1; }
+
+          render | check off || fail "default: timeseries rendered"
+          render --set clickhouse.timeseries.enabled=true | check on || fail "enabled: incomplete"
+          render --set clickhouse.timeseries.enabled=true --set opentelemetry-collector.enabled=false | check off \
+            || fail "no bundled ClickHouse: timeseries rendered"
+          # --reuse-values from a release without clickhouse.timeseries.
+          render --set clickhouse.timeseries=null | check off || fail "timeseries=null: render failed or rendered"
+          # ClickHouse would merge an extraOverrides <http_handlers> with the
+          # chart's into one broken rule, so the render refuses.
+          if render --set clickhouse.timeseries.enabled=true \
+               --set-string 'clickhouse.extraOverrides=<clickhouse><http_handlers><rule/></http_handlers></clickhouse>' >/dev/null 2>&1; then
+            fail "extraOverrides with <http_handlers>: render did not fail"
+          fi
+          # The RoleBinding names the ServiceAccount the collector pod runs as.
+          sa() { render --set clickhouse.timeseries.enabled=true "$@" | python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          rb = next(d for d in docs if d["kind"] == "RoleBinding" and d["metadata"]["name"] == "nudgebee-agent-collector-timeseries")
+          dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("opentelemetry-collector"))
+          print(rb["subjects"][0]["name"], dep["spec"]["template"]["spec"].get("serviceAccountName", "default"))'; }
+          for args in "" "--set opentelemetry-collector.serviceAccount.create=false" "--set opentelemetry-collector.serviceAccount.name=otel-sa"; do
+            read -r bound runs <<<"$(sa $args)"
+            [ "$bound" = "$runs" ] || fail "${args:-default}: RoleBinding names $bound, the collector runs as $runs"
+          done
+          # The cluster label and the runner's TIMESERIES_CLUSTER carry the same
+          # value; CLUSTER_NAME is never set. With no clusterName and no lookup
+          # (helm template) neither is set. An operator's own TIMESERIES_CLUSTER
+          # is not doubled.
+          cluster() { render --set clickhouse.timeseries.enabled=true "$@" | python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          col = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "nudgebee-agent-collector-timeseries")
+          exp = yaml.safe_load(col["data"]["timeseries.yaml"])["exporters"]["prometheus_remote_write/clickhouse_ts"]
+          label = (exp.get("external_labels") or {}).get("cluster", "-")
+          dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
+          env = [e for c in dep["spec"]["template"]["spec"]["containers"] for e in c.get("env") or []]
+          ts = [e.get("value", "") for e in env if e["name"] == "TIMESERIES_CLUSTER"]
+          assert not any(e["name"] == "CLUSTER_NAME" for e in env), "CLUSTER_NAME set"
+          print(label, ",".join(ts) or "-")'; }
+          [ "$(cluster --set clickhouse.timeseries.clusterName=prod-eu)" = "prod-eu prod-eu" ] || fail "clusterName: label and env differ"
+          [ "$(cluster)" = "- -" ] || fail "no cluster known: label or env set"
+          [ "$(cluster --set clickhouse.timeseries.clusterName=prod-eu \
+                 --set 'runner.additional_env_vars[0].name=TIMESERIES_CLUSTER' --set 'runner.additional_env_vars[0].value=mine')" = "prod-eu mine" ] \
+            || fail "own TIMESERIES_CLUSTER: doubled or overridden"
+          echo 'ok: clickhouse.timeseries'
+
+      # The collector exits when its clickhouse exporters cannot create their
+      # tables, so it crash-looped whenever it started before ClickHouse. Its
+      # wait-for-clickhouse init container holds it back, and must get the
+      # exporter's endpoint, including one an operator overrides.
+      - name: Assert the collector waits for ClickHouse
+        run: |
+          endpoint() {
+            helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "$@" | python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
+          init = [c for c in dep["spec"]["template"]["spec"].get("initContainers") or [] if c["name"] == "wait-for-clickhouse"]
+          assert len(init) == 1, "no wait-for-clickhouse init container"
+          print(next(e["value"] for e in init[0]["env"] if e["name"] == "CLICKHOUSE_ENDPOINT"))'
+          }
+          fail() { echo "$*"; exit 1; }
+          case "$(endpoint)" in tcp://nudgebee-agent-clickhouse:9000\?*) ;; *) fail "default: endpoint not filled in";; esac
+          [ "$(endpoint --set 'opentelemetry-collector.config.exporters.clickhouse.endpoint=tcp://ch.example.com:9440')" = "tcp://ch.example.com:9440" ] \
+            || fail "overridden endpoint not used"
+          echo 'ok: collector waits for ClickHouse'
 
       # logs.collection is the one switch for where container logs go. node-agent
       # points the node-agent's log push at the bundled collector and is the only
@@ -465,8 +629,8 @@ jobs:
           check ''
           check '' --set runner.enableWritePermissions=true
           check '' --set runner.readOnly=true
-          check '' --set runner.customResourceRead=true
-          check '' --set runner.customResourceRead=true --set runner.readOnly=true
+          check '' --set runner.customResourceRead.enabled=true
+          check '' --set runner.customResourceRead.enabled=true --set runner.readOnly=true
           check 'ClusterRole/nudgebee-agent-runner-scanner-pullsecrets-read:get Role/nudgebee-agent-runner-scanner-pullsecrets:create,delete,patch,update' \
             --set runner.scannerAutoCopyPullSecrets=true
           check 'ClusterRole/nudgebee-agent-runner-helm-releases:list' --set runner.helmReleaseDiscovery=true

@@ -100,6 +100,31 @@ func (b *Builder) findingIDFor(m MatchedTrigger) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(b.AccountID+"|"+m.AggregationKey+"|"+m.OccurrenceKey)).String()
 }
 
+// alertFindingID returns the Finding ID for one Alertmanager alert.
+//
+// Alertmanager re-sends a firing alert every repeat_interval, and each
+// re-send carries the same fingerprint and startsAt. A random ID per
+// delivery made the server store every re-send as a new event. The ID is
+// therefore a UUIDv5 of (account, fingerprint, startsAt), so each re-send
+// and the final resolve name the event the first delivery created. A new
+// firing of the same alert has a new startsAt and so gets a new event.
+//
+// startsAt is truncated to the second and written in UTC, so the same
+// firing hashes the same whatever precision or offset it arrives with.
+// Without a fingerprint or a real startsAt there is nothing stable to hash,
+// and the ID stays random as before.
+func (b *Builder) alertFindingID(a alertManagerAlert) string {
+	if a.Fingerprint == "" || a.StartsAt == "" {
+		return uuid.NewString()
+	}
+	startsAt, err := time.Parse(time.RFC3339, a.StartsAt)
+	if err != nil || startsAt.Year() <= 1 {
+		return uuid.NewString()
+	}
+	start := startsAt.UTC().Truncate(time.Second).Format(time.RFC3339)
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(b.AccountID+"|prometheus|"+a.Fingerprint+"|"+start)).String()
+}
+
 // FromMatchedTrigger wraps a kubewatch K8s-event payload into a Finding
 // envelope when a trigger matcher fired. Differs from FromKubewatchEvent
 // in two important ways:
@@ -131,6 +156,13 @@ func (b *Builder) FromMatchedTrigger(matchSpec MatchedTrigger, rawData []byte) (
 	subjectOwner, subjectOwnerKind := matchSpec.Owner.Name, matchSpec.Owner.Kind
 	if subjectOwner != "" {
 		serviceKey = matchSpec.SubjectNamespace + "/" + subjectOwner
+	}
+	if matchSpec.Unattributed {
+		// A service key is how alerts and changes are correlated; a custom
+		// resource named after a workload would otherwise be correlated
+		// with it by name alone.
+		serviceKey = ""
+		subjectOwner, subjectOwnerKind = "", ""
 	}
 
 	finding := Finding{
@@ -183,6 +215,13 @@ type MatchedTrigger struct {
 	SubjectNamespace string
 	SubjectKind      string
 	SubjectNode      string
+	// SubjectDisplayKind is the Kind for titles and descriptions when
+	// SubjectKind is group-qualified ("Certificate" for
+	// "certificate.cert-manager.io"); empty otherwise.
+	SubjectDisplayKind string
+	// Unattributed: a custom-resource change. Sent with an empty service key
+	// and no owner, so the backend never links it to a same-named workload.
+	Unattributed bool
 	// MatcherName is for log + metric labels; not emitted on the Finding.
 	MatcherName string
 
@@ -220,7 +259,7 @@ func (m MatchedTrigger) Title() string {
 		// model nothing to work with. Name the object instead — with more
 		// than one changed kind in play (a Deployment and the ConfigMap it
 		// mounts) the kind is the part that distinguishes them.
-		return fmt.Sprintf("%s %s was changed", kindDisplay(m.SubjectKind), m.subjectPath())
+		return fmt.Sprintf("%s %s was changed", m.displayKind(), m.subjectPath())
 	default:
 		return fmt.Sprintf("%s on %s/%s", m.AggregationKey, m.SubjectNamespace, m.SubjectName)
 	}
@@ -236,6 +275,14 @@ var kindDisplayNames = map[string]string{
 	"statefulset": "StatefulSet",
 	"ingress":     "Ingress",
 	"rollout":     "Rollout",
+}
+
+// displayKind is the Kind for user-facing text.
+func (m MatchedTrigger) displayKind() string {
+	if m.SubjectDisplayKind != "" {
+		return m.SubjectDisplayKind
+	}
+	return kindDisplay(m.SubjectKind)
 }
 
 func kindDisplay(kind string) string {
@@ -274,6 +321,9 @@ func (m MatchedTrigger) Description() string {
 				"Workloads consuming these values via envFrom or a mounted file only pick them up when their pods restart."
 		}
 		kind := m.SubjectKind
+		if m.SubjectDisplayKind != "" {
+			kind = m.SubjectDisplayKind
+		}
 		if kind == "" {
 			kind = "resource"
 		}
@@ -454,7 +504,7 @@ func (b *Builder) alertToFinding(a alertManagerAlert) (FindingEnvelope, error) {
 		startsAt = utcDBStr(time.Now().UTC())
 	}
 	serviceKey := subjectNamespace + "/" + subjectName
-	id := uuid.NewString()
+	id := b.alertFindingID(a)
 
 	rawJSON, err := json.Marshal(a)
 	if err != nil {

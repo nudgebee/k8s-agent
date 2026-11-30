@@ -170,24 +170,6 @@ func TestValidate_RelaySig_ReplayedReadStillRuns(t *testing.T) {
 	}
 }
 
-// A replay of a request that also carries another credential falls through to
-// that check as before; only the path that would have rejected it changes.
-func TestValidate_RelaySig_ReplayWithOtherCredentialsFallsThrough(t *testing.T) {
-	priv, pub := relaysigKey(t)
-	ver, _ := relaysig.NewVerifier(pub, discardLogger())
-	v := &Validator{LightActions: map[string]struct{}{"get_resource": {}}, RelayVerifier: ver}
-
-	body := []byte(`{"account_id":"a","action_name":"delete_workload","action_params":{}}`)
-	if err := v.Validate(signedRelayReq(priv, body, "delete_workload", "dup-3")); err != nil {
-		t.Fatalf("first delivery: %v", err)
-	}
-	again := signedRelayReq(priv, body, "delete_workload", "dup-3")
-	again.Signature = "v0=not-a-valid-hmac"
-	if err := v.Validate(again); err == nil || errors.Is(err, ErrDuplicateDelivery) {
-		t.Fatalf("err = %v; want the HMAC check's own error", err)
-	}
-}
-
 // A forged signature that reuses a seen nonce is not a duplicate: the nonce is
 // only checked once the signature verifies.
 func TestValidate_RelaySig_ForgedReplayIsNotADuplicate(t *testing.T) {
@@ -203,5 +185,68 @@ func TestValidate_RelaySig_ForgedReplayIsNotADuplicate(t *testing.T) {
 	forged.BodyRaw = body // signature no longer matches the body
 	if err := v.Validate(forged); err == nil || errors.Is(err, ErrDuplicateDelivery) {
 		t.Fatalf("err = %v; want an ordinary rejection", err)
+	}
+}
+
+// A signature-only action is refused on the light-action path even when the
+// allowlist (startup or refreshed) lists it, and still passes with a valid
+// relay signature.
+func TestValidate_SignedOnly(t *testing.T) {
+	priv, pub := relaysigKey(t)
+	ver, err := relaysig.NewVerifier(pub, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const action = "pod_script_run_enricher"
+	v := &Validator{
+		LightActions:  map[string]struct{}{action: {}, "get_resource": {}},
+		RelayVerifier: ver,
+		SignedOnly:    map[string]SignedRule{action: nil},
+	}
+
+	if err := v.Validate(&Request{ActionName: action}); err == nil {
+		t.Fatal("unsigned signature-only action should be refused")
+	}
+	v.SetLightActions(map[string]struct{}{action: {}})
+	if err := v.Validate(&Request{ActionName: action}); err == nil {
+		t.Fatal("a refreshed allowlist must not re-open a signature-only action")
+	}
+	if err := v.Validate(&Request{ActionName: "pod_script_run_enricher_x"}); err == nil {
+		t.Fatal("unlisted action should be refused")
+	}
+
+	body := []byte(`{"account_id":"a","action_name":"pod_script_run_enricher","action_params":{}}`)
+	if err := v.Validate(signedRelayReq(priv, body, action, "s1")); err != nil {
+		t.Fatalf("valid relay sig should authorize a signature-only action: %v", err)
+	}
+	if err := v.Validate(signedRelayReq(priv, body, action, "s1")); !errors.Is(err, ErrDuplicateDelivery) {
+		t.Fatalf("replayed signature-only action: got %v, want ErrDuplicateDelivery", err)
+	}
+}
+
+// With a key, a write light action without a valid signature is refused and
+// the error names the verification failure; a valid signature runs it.
+func TestValidate_SignedOnly_InvalidSignatureNamesTheFailure(t *testing.T) {
+	priv, pub := relaysigKey(t)
+	ver, _ := relaysig.NewVerifier(pub, discardLogger())
+	const action = "delete_alert_rule"
+	v := &Validator{
+		LightActions:  map[string]struct{}{action: {}},
+		RelayVerifier: ver,
+		SignedOnly:    map[string]SignedRule{action: nil},
+	}
+
+	if err := v.Validate(&Request{ActionName: action}); !errors.Is(err, errNoRelaySignature) {
+		t.Fatalf("unsigned: err = %v; want errNoRelaySignature", err)
+	}
+	body := []byte(`{"action_name":"delete_alert_rule","action_params":{"name":"r"}}`)
+	bad := signedRelayReq(priv, body, action, "w1")
+	bad.BodyRaw = []byte(`{"action_name":"delete_alert_rule","action_params":{"name":"other"}}`)
+	err := v.Validate(bad)
+	if err == nil || errors.Is(err, errNoRelaySignature) || errors.Is(err, ErrDuplicateDelivery) {
+		t.Fatalf("tampered: err = %v; want the verification failure", err)
+	}
+	if err := v.Validate(signedRelayReq(priv, body, action, "w2")); err != nil {
+		t.Fatalf("valid signature: %v", err)
 	}
 }

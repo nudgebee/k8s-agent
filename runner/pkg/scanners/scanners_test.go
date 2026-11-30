@@ -69,6 +69,16 @@ func TestBuildJob_HygieneInvariants(t *testing.T) {
 	if job.Namespace != "ns" {
 		t.Errorf("namespace = %q; agent must clamp", job.Namespace)
 	}
+	// The pod carries the Job's labels, so pod watchers can recognise a scan pod.
+	podLabels := job.Spec.Template.Labels
+	for k, v := range job.Labels {
+		if podLabels[k] != v {
+			t.Errorf("pod template label %s = %q; want the Job's %q", k, podLabels[k], v)
+		}
+	}
+	if podLabels[jobNameSelectorLabel] != "popeye-scan-abcd1234" {
+		t.Errorf("pod template job-name label = %q; want the Job name", podLabels[jobNameSelectorLabel])
+	}
 	if job.Spec.Template.Spec.RestartPolicy != corev1.RestartPolicyNever {
 		t.Errorf("RestartPolicy = %v; want Never", job.Spec.Template.Spec.RestartPolicy)
 	}
@@ -135,10 +145,24 @@ func TestBuildJob_ServiceAccountFallback(t *testing.T) {
 		t.Errorf("SA fallback = %q; want default-sa", got)
 	}
 
-	// Server-supplied ServiceAccount wins.
-	job = r.BuildJob(JobSpec{NamePrefix: "x", Image: "x:1", ServiceAccount: "explicit-sa"}, "x-2", "u")
-	if got := job.Spec.Template.Spec.ServiceAccountName; got != "explicit-sa" {
-		t.Errorf("explicit SA = %q; want explicit-sa", got)
+	// A server-supplied ServiceAccount is ignored: it could name the runner's
+	// own account.
+	job = r.BuildJob(JobSpec{NamePrefix: "x", Image: "x:1", ServiceAccount: "runner-service-account"}, "x-2", "u")
+	if got := job.Spec.Template.Spec.ServiceAccountName; got != "default-sa" {
+		t.Errorf("requested SA = %q; want default-sa", got)
+	}
+}
+
+func TestBuildJob_TokenMount(t *testing.T) {
+	r := NewRunner(fake.NewClientset(), "ns", "default-sa")
+
+	job := r.BuildJob(JobSpec{NamePrefix: "x", Image: "x:1"}, "x-1", "u")
+	if got := job.Spec.Template.Spec.AutomountServiceAccountToken; got == nil || !*got {
+		t.Errorf("default automount = %v; want true", got)
+	}
+	job = r.BuildJob(JobSpec{NamePrefix: "x", Image: "x:1", NoAPIAccess: true}, "x-2", "u")
+	if got := job.Spec.Template.Spec.AutomountServiceAccountToken; got == nil || *got {
+		t.Errorf("no_api_access automount = %v; want false", got)
 	}
 }
 

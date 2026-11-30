@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -93,18 +94,20 @@ func (a *triggerAdapter) MatchK8sEvent(operation, kind string, obj, oldObj map[s
 			extras = append(extras, map[string]any(b))
 		}
 		out = append(out, alerts.MatchedTrigger{
-			AggregationKey:   m.Spec.AggregationKey,
-			Priority:         m.Spec.Priority,
-			FindingType:      m.Spec.FindingType,
-			Fingerprint:      m.Fingerprint,
-			OccurrenceKey:    m.OccurrenceKey,
-			Owner:            alerts.OwnerRef{Name: m.Owner.Name, Kind: m.Owner.Kind},
-			SubjectName:      m.SubjectName,
-			SubjectNamespace: m.SubjectNamespace,
-			SubjectKind:      m.SubjectKind,
-			SubjectNode:      m.SubjectNode,
-			MatcherName:      m.Spec.Name,
-			ExtraBlocks:      extras,
+			AggregationKey:     m.Spec.AggregationKey,
+			Priority:           m.Spec.Priority,
+			FindingType:        m.Spec.FindingType,
+			Fingerprint:        m.Fingerprint,
+			OccurrenceKey:      m.OccurrenceKey,
+			Owner:              alerts.OwnerRef{Name: m.Owner.Name, Kind: m.Owner.Kind},
+			SubjectName:        m.SubjectName,
+			SubjectNamespace:   m.SubjectNamespace,
+			SubjectKind:        m.SubjectKind,
+			SubjectNode:        m.SubjectNode,
+			SubjectDisplayKind: m.SubjectDisplayKind,
+			Unattributed:       m.Unattributed,
+			MatcherName:        m.Spec.Name,
+			ExtraBlocks:        extras,
 		})
 	}
 	return out
@@ -160,6 +163,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		"echo":   {},
 		"health": {},
 	}
+	// writeLightActions are the light actions that change the cluster. When the
+	// agent can verify relay signatures they need a valid one (the validator's
+	// SignedOnly); without the key they stay unsigned so the agent keeps
+	// working. Add an action here where it is registered as a light action.
+	// A rule narrows that to some requests; nil = every request.
+	writeLightActions := map[string]auth.SignedRule{}
 
 	// registerProxy wires a read-only proxy datasource so the backend never
 	// gets a 401 "not in light-action allowlist" or 404 "action not
@@ -176,7 +185,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// disabled (the constructors are cheap and make no network calls), so the
 	// action NAMES always come straight from the package and can't drift.
 	// Only read-only proxies go through here; mutations / pod-exec stay out of
-	// lightActions and require HMAC or RSA partial-keys.
+	// lightActions and require a valid relay signature. http_proxy_request is
+	// the exception: it forwards any method, so non-GET calls are marked as
+	// writes below.
 	registerProxy := func(datasource string, enabled bool, real map[string]dispatch.Handler) {
 		for action, h := range real {
 			lightActions[action] = struct{}{}
@@ -221,12 +232,32 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		cfg.K8sWatchEnabled = false
 	}
 
+	// Identities: in split mode each Kubernetes call runs as the account that
+	// matches it (pkg/identity) — reads as the reader, exec as exec, changes as
+	// the writer — with tokens the runner mints for them. Legacy mode (a chart
+	// that predates split identities) uses the runner's own client everywhere.
+	ids, readerReady, err := setupIdentities(ctx, cfg, typedKube, dynamicKube, kubeRestCfg, logger)
+	if err != nil {
+		return err
+	}
+	rd := ids.Reader
+	ex := identityOrReader(ids, ids.Exec)
+	wr := identityOrReader(ids, ids.Writer)
+	if !readerReady {
+		// Informers that cannot list never sync; do not start them. The
+		// identity watcher restarts the agent once the reader passes.
+		cfg.DiscoveryEnabled = false
+		cfg.K8sWatchEnabled = false
+	}
+
 	// Service-discovery: only fills blank URLs, never overrides env. Mirrors
 	// the legacy PrometheusDiscovery / AlertManagerDiscovery / GrafanaLokiDiscovery.
 	// A 1h cache avoids hammering the API server.
-	disc := svcdiscover.New(typedKube, "")
+	disc := svcdiscover.New(rd.Typed, "")
 	if cfg.PrometheusURL == "" {
-		if u := disc.FindFirst(ctx, svcdiscover.PrometheusSelectors); u != "" {
+		if !cfg.PrometheusDiscoveryEnabled {
+			logger.Info("prometheus discovery disabled (PROMETHEUS_DISCOVERY_ENABLED=false); only PROMETHEUS_URL is used")
+		} else if u := disc.FindFirst(ctx, svcdiscover.PrometheusSelectors); u != "" {
 			cfg.PrometheusURL = u
 			logger.Info("prometheus auto-discovered", "url", redact.URL(u))
 		}
@@ -290,6 +321,13 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			logger.Warn("prometheus Azure auth requested but AZURE_CLIENT_ID/AZURE_TENANT_ID incomplete — ignoring")
 		}
 	}
+	// With no Prometheus, PromQL can fall back to ClickHouse's Prometheus
+	// query API once a probe finds node-agent data there (see the watcher
+	// below); ForURL keeps each backend's auth.
+	chPromQL := clickhousePromQLURL(cfg)
+	if chPromQL != "" {
+		clickhousePromQLRequests(promClient, chPromQL, cfg.ClickHouseUser, cfg.ClickHousePassword)
+	}
 	ph := prometheus.Handlers(promClient)
 	maps.Copy(handlers, ph)
 	for name := range ph {
@@ -339,16 +377,24 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// agent — which read prometheus_url from the Robusta global_config ConfigMap
 	// — by bumping only the image tag on the old chart, which never sets the
 	// PROMETHEUS_URL env the Go agent reads.
-	watchForPrometheus := promClient.URL() == ""
-	if watchForPrometheus {
-		logger.Warn("prometheus not configured: PROMETHEUS_URL is unset and none was autodiscovered at startup; prometheus_* actions, rightsizing, service-map and the Prometheus health badge stay unavailable until one is found",
-			"retry_interval", promDiscoveryInterval)
+	watchForPrometheus := cfg.PrometheusURL == "" && cfg.PrometheusDiscoveryEnabled
+	if promClient.URL() == "" {
+		if watchForPrometheus {
+			logger.Warn("prometheus not configured: PROMETHEUS_URL is unset and none was autodiscovered at startup; prometheus_* actions, rightsizing, service-map and the Prometheus health badge stay unavailable until one is found",
+				"retry_interval", promDiscoveryInterval)
+		} else {
+			logger.Warn("prometheus not configured: PROMETHEUS_URL is unset and discovery is disabled (PROMETHEUS_DISCOVERY_ENABLED=false); prometheus_* actions, rightsizing, service-map and the Prometheus health badge stay unavailable unless the ClickHouse PromQL fallback takes over")
+		}
 	}
 
 	// Service map needs the same Prometheus client (queries Coroot eBPF
 	// metrics in-cluster). Registered unconditionally; the handlers report
 	// the missing URL themselves until one is found.
 	smSvc := servicemap.New(promClient, cfg.ClusterName)
+	// On the ClickHouse fallback there are no kube_* series: past windows keep
+	// taking their inventory from the cache until a Prometheus is discovered.
+	smSvc.HasPrometheus = func() bool { return promBackend(promClient, chPromQL) == promBackendPrometheus }
+	smSvc.TimeSeriesCluster = cfg.TimeSeriesCluster
 	smHandlers := servicemap.Handlers(smSvc, cfg.AccountID)
 	maps.Copy(handlers, smHandlers)
 	for name := range smHandlers {
@@ -439,6 +485,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 
 	targets := config.ParseTargets(cfg.HTTPProxyTargets)
 	registerProxy("http_proxy", len(targets) > 0, httpproxy.Handlers(httpproxy.New(targets, nil)))
+	writeLightActions["http_proxy_request"] = isWriteHTTPMethod
 	if len(targets) > 0 {
 		logger.Info("http proxy enabled", "targets", len(targets))
 	}
@@ -470,7 +517,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// the typed client. Light-action — log read is non-mutating; no signature
 	// required for log reads.
 	if typedKube != nil {
-		logsEnr := enrichers.NewLogsEnricher(typedKube, cfg.AccountID)
+		logsEnr := enrichers.NewLogsEnricher(rd.Typed, cfg.AccountID)
 		handlers["logs_enricher"] = logsEnr.Handle
 		lightActions["logs_enricher"] = struct{}{}
 		logger.Info("logs_enricher enabled")
@@ -526,7 +573,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		logger.Warn("SERVICE_MAP_SOURCE needs ClickHouse, which is not configured; using prometheus", "value", cfg.ServiceMapSource)
 	}
 	if typedKube != nil {
-		smSvc.NodeAgentCount = nodeAgentCounter(typedKube, installNamespace(cfg))
+		smSvc.NodeAgentCount = nodeAgentCounter(rd.Typed, installNamespace(cfg))
 	}
 	smSvc.UseClickHouse(ch, smSource, logger)
 	smSvc.StartSummary(ctx)
@@ -540,12 +587,17 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	lightActions["api_traces_enricher_v2"] = struct{}{}
 
 	if cfg.KubeEnabled {
-		kc := kube.NewClient(dynamicKube, typedKube)
+		kc := kube.NewClient(rd.Dynamic, rd.Typed)
 		kc.MaxResultBytes = cfg.GetResourceMaxBytes
 		kc.SetUnscopedListLimit(cfg.GetResourceUnscopedConcurrency)
 		// AllowWrite lifts the read-only verb allowlist; gated by the chart's
 		// runner.enableWritePermissions, which also grants the write RBAC.
 		kx := &kube.KubectlExecutor{AllowWrite: cfg.KubectlAllowWrite} // uses kubectl on PATH
+		if ids.Split {
+			// Each kubectl command runs with its own short-lived kubeconfig
+			// for the reader or the writer, never the runner's credential.
+			kx.Credentials = kubectlCredentials(ids, kubeRestCfg, installNamespace(cfg))
+		}
 		kh := kube.Handlers(kc, kx, cfg.AccountID)
 		maps.Copy(handlers, kh)
 		for name := range kh {
@@ -558,16 +610,26 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			// The operator enabling write RBAC explicitly opts into that.
 			lightActions[name] = struct{}{}
 		}
+		if cfg.KubectlAllowWrite {
+			// Only commands the read-only executor would refuse are writes, so
+			// reads through it keep the light-action path.
+			writeLightActions["kubectl_command_executor"] = isWriteKubectlCommand
+		}
 		logger.Info("kube primitives enabled", "actions", len(kh), "kubectl_allow_write", cfg.KubectlAllowWrite)
 
 		// list_helm_releases decodes Helm release Secrets here and returns chart
 		// metadata only — the release values and manifests stay in the cluster.
 		// Needs the cluster-wide secrets list that runner.helmReleaseDiscovery
-		// grants; without it the call returns ErrHelmReleaseDiscoveryDisabled.
+		// grants; without it the call returns ErrHelmReleaseDiscoveryDisabled,
+		// unless the caller passes labels_fallback=true, in which case the
+		// releases are derived from object labels instead (source "labels").
 		if typedKube != nil {
 			handlers["list_helm_releases"] = func(ctx context.Context, p map[string]any) (any, error) {
 				ns, _ := p["namespace"].(string)
-				rels, err := discovery.ListHelmReleases(ctx, typedKube, ns)
+				rels, err := discovery.ListHelmReleases(ctx, rd.Typed, ns)
+				if errors.Is(err, discovery.ErrHelmReleaseDiscoveryDisabled) && truthy(p["labels_fallback"]) {
+					rels, err = discovery.ListHelmReleasesFromLabels(ctx, rd.Typed, ns)
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -582,21 +644,25 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	}
 
 	if cfg.ScannersEnabled {
+		if cfg.ScriptServiceAccount == "" {
+			// A chart older than this image: its SCANNER_SERVICE_ACCOUNT is the
+			// runner's own account, so scan Jobs keep the runner's rights.
+			logger.Warn("SCRIPT_SERVICE_ACCOUNT is not set (chart older than the image): scan Jobs run as SCANNER_SERVICE_ACCOUNT, which older charts set to the runner's own account; upgrade the chart to run them as the read-only <release>-scanner account",
+				"service_account", cfg.ScannerServiceAccount)
+		}
 		runner := scanners.NewRunner(typedKube, cfg.ScannerNamespace, cfg.ScannerServiceAccount)
 		runner.AutoCopyPullSecrets = cfg.ScannerAutoCopyPullSecrets
 		sh := scanners.Handlers(runner)
 		maps.Copy(handlers, sh)
-		// schedule_k8s_job / wait_for_k8s_job / get_k8s_job_logs are light-actions.
-		// Trust chain: api-server holds RELAY_SERVER_SECRET_KEY → relay gates inbound
-		// requests on it → relay forwards to the agent's outbound WS. Adding HMAC at
-		// the agent doesn't strengthen that — anyone reaching the relay's /request
-		// already has the same secret api-server uses. Protection is the agent's
-		// hygiene clamps (namespace, BackoffLimit=0, concurrency cap=5, TTL=600s,
-		// 5 MiB log cap), which apply regardless of caller. Same posture as
-		// kubectl_command_executor (also a light-action under this trust model).
+		// The scanner actions are light actions; schedule_k8s_job and
+		// delete_k8s_job create and delete Jobs, so they are writes. The
+		// agent's hygiene clamps (namespace, BackoffLimit=0, concurrency cap=5,
+		// TTL=600s, 5 MiB log cap) apply regardless of caller.
 		for name := range sh {
 			lightActions[name] = struct{}{}
 		}
+		writeLightActions["schedule_k8s_job"] = nil
+		writeLightActions["delete_k8s_job"] = nil
 		// Background cleanup of finished Jobs/pods, independent of the cluster's
 		// TTLAfterFinished controller (which may be disabled in customer envs).
 		runner.StartReaper(ctx, logger)
@@ -604,7 +670,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	}
 
 	if cfg.PodExecEnabled {
-		execer := podexec.New(typedKube, kubeRestCfg)
+		execer := podexec.New(ex.Typed, ex.Rest)
 		// pod_profiler reuses the same gating: it spawns a privileged
 		// debugger pod + runs SPDY exec, both of which need the same
 		// signing posture as pod_bash_enricher. ProfilerHandler is
@@ -612,7 +678,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// SPDY); HandlersWithProfiler omits the action otherwise.
 		var profiler *podexec.ProfilerHandler
 		if kubeRestCfg != nil {
-			profiler = podexec.NewProfilerHandler(typedKube, kubeRestCfg)
+			// The profiler starts a privileged pod: a change.
+			profiler = podexec.NewProfilerHandler(wr.Typed, wr.Rest)
 			// Lets a request that carries no language resolve one from the
 			// node-agent's container_application_type metric — the signal
 			// the pod-details UI already uses. The pod_profiler playbook
@@ -625,8 +692,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		ph := podexec.HandlersWithProfiler(execer, profiler)
 		maps.Copy(handlers, ph)
 		// pod_bash_enricher / pod_profiler run arbitrary commands or spawn
-		// privileged pods. NOT light-action — require HMAC sig or RSA
-		// partial-keys.
+		// privileged pods. NOT light-action — they need a valid relay
+		// signature.
 		logger.Info("pod-exec enabled", "actions", len(ph))
 
 		// pod_script_run_enricher is gated on the same PodExecEnabled flag
@@ -634,31 +701,38 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// image + sources env vars from a k8s Secret + returns logs as a
 		// JsonBlock-wrapped Finding — the wire shape api-server's
 		// relay.CommandExecutor, runbook-server, and llm-server all expect).
-		// Service account: uses ScannerServiceAccount when set so we don't
-		// add a new env knob just for this; falls back to "" (cluster default).
-		runner := podrunner.New(typedKube, cfg.ScannerNamespace, cfg.ScannerServiceAccount, cfg.AccountID)
+		// Service account: the chart's <release>-script (cluster reads, no writes),
+		// never the runner's own. A request may opt down to no token
+		// (cluster_access=none) or, when the chart created one, up to the
+		// <release>-script-write (cluster_access=write, signed requests only — see the
+		// validator's SignedOnly below).
+		scriptSA := cfg.ScriptServiceAccount
+		if scriptSA == "" {
+			// A chart older than this image sets no SCRIPT_SERVICE_ACCOUNT;
+			// keep its behaviour rather than fall to the namespace default.
+			scriptSA = cfg.ScannerServiceAccount
+			logger.Warn("SCRIPT_SERVICE_ACCOUNT is not set: script pods run as the scanner service account; upgrade the chart to run them as the read-only <release>-script account",
+				"service_account", scriptSA)
+		}
+		runner := podrunner.New(typedKube, cfg.ScannerNamespace, scriptSA, cfg.AccountID)
+		runner.WriteServiceAccount = cfg.ScriptWriteServiceAccount
 		rh := podrunner.Handlers(runner)
 		maps.Copy(handlers, rh)
 		// By trust posture pod_script_run_enricher belongs with pod_bash_enricher
-		// (arbitrary command execution → HMAC/RSA only). But api-server's
-		// relay.CommandExecutor dispatches it UNSIGNED behind the relay's
-		// shared-secret gate — the k8s-mode DB integration connection tests
-		// (postgresql/mysql/clickhouse/mssql/oracle), runbook-server, and
-		// llm-server all reach it this way and none of them sign. Same situation
-		// as the PrometheusRule actions carved in below. Without this the
-		// dispatcher rejects every such request with "not in light-action
-		// allowlist", surfacing in the UI as a misleading "failed to connect to
-		// the cluster". Allowlist it here to close the gap without forcing
-		// signing into api-server's relay client. pod_bash_enricher / pod_profiler
-		// stay OUT — they have no unsigned api-server caller.
-		// TODO(security): this trades per-request HMAC/RSA verification for the
-		// relay's shared-secret gate, so a relay/secret compromise yields
-		// arbitrary in-cluster command execution. Remove this entry once
-		// api-server's relay client signs pod_script_run_enricher.
-		lightActions["pod_script_run_enricher"] = struct{}{}
+		// (arbitrary command execution). It is a light action so agents without
+		// the relay's public key keep running database connection tests and
+		// scripted runbook steps; it is also a write light action, so an agent
+		// with the key requires a valid relay signature for it.
+		// POD_SCRIPT_RUN_REQUIRE_SIGNATURE requires one even without the key
+		// (see the validator's SignedOnly below).
+		if !cfg.PodScriptRunRequireSignature {
+			lightActions["pod_script_run_enricher"] = struct{}{}
+			writeLightActions["pod_script_run_enricher"] = nil
+		}
 		logger.Info("pod-runner enabled",
 			"default_namespace", cfg.ScannerNamespace,
-			"service_account", cfg.ScannerServiceAccount,
+			"service_account", scriptSA,
+			"write_service_account", cfg.ScriptWriteServiceAccount,
 			"actions", len(rh))
 	}
 
@@ -670,13 +744,18 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				amHeaders[k] = v[0]
 			}
 		}
-		mut := mutate.New(typedKube, cfg.AlertManagerURL, amHeaders)
-		mut.SetDynamic(dynamicKube) // unlocks PrometheusRule CRUD actions
+		mut := mutate.New(wr.Typed, cfg.AlertManagerURL, amHeaders)
+		mut.SetDynamic(wr.Dynamic) // unlocks PrometheusRule CRUD actions
+		if ids.Split {
+			// Rules in the agent's own namespace are housekeeping (runner);
+			// the Prometheus selector lookup is a read.
+			mut.SetIdentityDynamics(dynamicKube, rd.Dynamic)
+		}
 		// SPDY exec capability for the rightsize_pvc downsize migration's
 		// data-mover pod. Without a REST config the downsize path errors at
 		// request time; expansion / replica / volume_delete still work.
 		if kubeRestCfg != nil {
-			mut.SetExec(podexec.New(typedKube, kubeRestCfg))
+			mut.SetExec(podexec.New(wr.Typed, wr.Rest))
 		}
 		// Required by the legacy alert-rule path.
 		installNs := installNamespace(cfg)
@@ -695,14 +774,14 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		}
 		mh := mutate.Handlers(mut)
 		maps.Copy(handlers, mh)
-		// Most Group-D mutations REQUIRE RSA partial-keys in production and
-		// stay out of lightActions. The two PrometheusRule legacy actions are
-		// the exception: api-server → relay → agent today sends them unsigned
-		// behind the relay's shared-secret gate, same posture as the read
-		// primitives. Carving them in here closes the gap without forcing
-		// signing into api-server's relay client.
+		// Group-D mutations need a valid relay signature and stay out of
+		// lightActions. The two PrometheusRule legacy actions are light actions
+		// so agents without the relay's public key can still manage alert
+		// rules; with the key they need a signature like any write.
 		lightActions["create_or_replace_alert_rule"] = struct{}{}
 		lightActions["delete_alert_rule"] = struct{}{}
+		writeLightActions["create_or_replace_alert_rule"] = nil
+		writeLightActions["delete_alert_rule"] = nil
 		logger.Info("mutate enabled",
 			"alertmanager_url", cfg.AlertManagerURL,
 			"loki_rules_url", cfg.LokiRulesURL,
@@ -714,17 +793,20 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// resource requests/limits (recommend_only skips the patch). Needs both
 	// Prometheus (usage) and the dynamic client (read + Update across
 	// Deployment/StatefulSet/DaemonSet/ReplicaSet/Rollout). Driven by
-	// runbook-server's optimizer over the relay's shared-secret /request path —
-	// unsigned, same trust posture as the alert-rule mutations carved in above —
-	// so it goes in lightActions. Skipped when either client is unavailable
+	// runbook-server's optimizer over the relay's /request path; a light action
+	// like the alert-rule mutations above, and a write when it patches.
+	// Skipped when either client is unavailable
 	// rather than registered as a fail-auth stub.
 	if dynamicKube != nil {
 		// typedKube (may be nil) enables zero-downtime in-place pod resize; the
 		// rightsizer falls back to the template rollout when it's unavailable or
 		// the cluster is < 1.33.
-		rs := rightsize.New(promClient, dynamicKube, typedKube)
+		rs := rightsize.New(promClient, wr.Dynamic, wr.Typed)
+		rs.SetReaders(rd.Dynamic, rd.Typed)
 		maps.Copy(handlers, rightsize.Handlers(rs))
 		lightActions["continuous_rightsizing"] = struct{}{}
+		// recommend_only runs read usage and patch nothing.
+		writeLightActions["continuous_rightsizing"] = isRightsizingApply
 		logger.Info("continuous_rightsizing enabled")
 	} else {
 		logger.Warn("continuous_rightsizing disabled — needs a dynamic K8s client")
@@ -738,26 +820,17 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// and is NOT a lightAction (an unsigned WS delivery of a mutation is
 	// correctly rejected). Skipped when the dynamic client is unavailable.
 	if dynamicKube != nil {
-		handlers["rightsizing_resource"] = rightsize.NewApplier(dynamicKube).Handle
+		handlers["rightsizing_resource"] = rightsize.NewApplier(wr.Dynamic).Handle
 		logger.Info("rightsizing_resource enabled")
 	} else {
 		logger.Warn("rightsizing_resource disabled — needs a dynamic K8s client")
 	}
 
-	// Read primitives are light-action (no signature). Mutations and pod-exec
-	// actions are NOT in lightActions, so the dispatcher rejects them unless
-	// the request carries a valid HMAC signature OR RSA partial-keys.
+	// Read primitives are light actions (no signature needed). Every other
+	// action needs a valid relay signature, and so do the write light actions
+	// when this agent has the relay's public key.
 	validator := &auth.Validator{
-		SigningKey:   cfg.AuthSecretKey,
 		LightActions: lightActions,
-	}
-	if cfg.RSAPrivateKeyPath != "" {
-		priv, err := auth.LoadPrivateKey(cfg.RSAPrivateKeyPath)
-		if err != nil {
-			return fmt.Errorf("load RSA private key: %w", err)
-		}
-		validator.PrivateKey = priv
-		logger.Info("RSA partial-keys auth enabled", "key_path", cfg.RSAPrivateKeyPath)
 	}
 	// Relay-signature verification: when the relay's public key is provisioned,
 	// a valid relay signature authorizes any action (this is how UI mutations
@@ -767,6 +840,43 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		return fmt.Errorf("init relay signature verifier: %w", err)
 	}
 	validator.RelayVerifier = relayVerifier
+	signedOnly := map[string]auth.SignedRule{}
+	writesNeedSignature := relayVerifier.Enabled() && cfg.WriteActionsRequireSignature
+	switch {
+	case writesNeedSignature:
+		maps.Copy(signedOnly, writeLightActions)
+		logger.Info("write actions require a relay signature", "actions", sortedNames(writeLightActions), "pod_shell_and_http_proxy_writes", true)
+	case relayVerifier.Enabled():
+		logger.Warn("WRITE_ACTIONS_REQUIRE_SIGNATURE is off: these actions run without a relay signature", "actions", sortedNames(writeLightActions))
+	default:
+		logger.Warn("RELAY_SIGNING_PUBLIC_KEY is not set: these actions run without a relay signature; set runner.nudgebee.relay_signing_public_key to require one", "actions", sortedNames(writeLightActions))
+	}
+	// A script that asks for <release>-script-write (cluster_access=write) needs a
+	// valid relay signature whatever the switches above say: it runs
+	// caller-chosen code with the runner's write rights.
+	if cfg.PodExecEnabled && cfg.ScriptWriteServiceAccount != "" {
+		// Already present means nil: every request is signed-only already.
+		if _, ok := signedOnly["pod_script_run_enricher"]; !ok {
+			signedOnly["pod_script_run_enricher"] = podrunner.IsWriteRequest
+		}
+		if !relayVerifier.Enabled() {
+			logger.Warn("SCRIPT_WRITE_SERVICE_ACCOUNT is set but RELAY_SIGNING_PUBLIC_KEY is not; every cluster_access=write script request will be refused")
+		}
+	}
+	if cfg.PodScriptRunRequireSignature {
+		signedOnly["pod_script_run_enricher"] = nil
+		if !relayVerifier.Enabled() {
+			// The backend reaches this action through the relay, so without the
+			// relay's key no request gets through.
+			logger.Warn("POD_SCRIPT_RUN_REQUIRE_SIGNATURE is on but RELAY_SIGNING_PUBLIC_KEY is not set; every pod_script_run_enricher request will be refused")
+		} else {
+			logger.Info("pod_script_run_enricher requires a signed request")
+		}
+	}
+	validator.SignedOnly = signedOnly
+	// Pod-shell start/exec, every API-proxy call and Grafana / Prometheus
+	// writes follow the same switch.
+	validator.SignedMessageWrites = writesNeedSignature
 
 	// refresh_playbook hot-reloads the allowlist from the backend so we can
 	// add new actions to a running agent without a customer Helm upgrade.
@@ -801,6 +911,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	}
 
 	mreg := metrics.New()
+	guardIdentityActions(handlers, ids)
 	disp := dispatch.New(dispatch.Config{
 		Logger:          logger,
 		LongTaskTimeout: longTaskTimeout,
@@ -816,7 +927,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// loops (after errgroup is built).
 	var shellMgr *podshell.Manager
 	if typedKube != nil && kubeRestCfg != nil {
-		shellMgr = podshell.NewManager(typedKube, kubeRestCfg)
+		shellMgr = podshell.NewManager(ex.Typed, ex.Rest)
 		disp.SetTerminal(&shellTerminalAdapter{m: shellMgr})
 		logger.Info("pod_shell enabled")
 	}
@@ -837,11 +948,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// Prometheus path the collector's `/prometheus-v2/*` route forwards
 		// through (relay-server/pkg/utils/utils.go:77).
 		gp := grafana.New(grafanaURL, grafanaUser, grafanaPass, extraHeaders,
-			promClient.URL(), config.ParseHeaders(cfg.PrometheusHeaders), nil)
+			prometheusProxyURL(promClient, chPromQL)(), config.ParseHeaders(cfg.PrometheusHeaders), nil)
 		// Read the URL per request rather than pinning the one we had at
 		// startup, so the /prometheus-v2/* route works on a Prometheus that
-		// only shows up later.
-		gp.PrometheusURLFn = promClient.URL
+		// only shows up later. Not the ClickHouse fallback: the proxy does not
+		// carry the client's authorizer.
+		gp.PrometheusURLFn = prometheusProxyURL(promClient, chPromQL)
 		disp.SetGrafana(&grafanaAdapter{p: gp})
 		if grafanaURL != "" {
 			logger.Info("grafana proxy enabled", "url", redact.URL(grafanaURL))
@@ -890,18 +1002,44 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	}
 	var sharedFactory informers.SharedInformerFactory
 	if typedKube != nil && (cfg.DiscoveryEnabled || cfg.K8sWatchEnabled) {
-		sharedFactory = discovery.NewFactory(typedKube, cfg.DiscoveryResync, cfg.K8sWatchEnabled)
+		sharedFactory = discovery.NewFactory(rd.Typed, cfg.DiscoveryResync, cfg.K8sWatchEnabled)
 	}
+	smInventory, ok := servicemap.ParseInventory(cfg.ServiceMapInventory)
+	if !ok {
+		logger.Warn("unknown SERVICE_MAP_INVENTORY; using prometheus", "value", cfg.ServiceMapInventory)
+	}
+	if smInventory == servicemap.InventoryKubernetes {
+		if sharedFactory == nil {
+			logger.Warn("SERVICE_MAP_INVENTORY=kubernetes needs DISCOVERY_ENABLED or K8S_WATCH_ENABLED; using prometheus")
+			smInventory = servicemap.InventoryPrometheus
+		} else {
+			// Asked for before discovery or the k8s watch starts the factory,
+			// which then starts these informers too. Not started here:
+			// discovery sets watch error handlers, which fail once started.
+			smSvc.Kube = servicemap.NewKubeCache(sharedFactory)
+		}
+	}
+	smSvc.Inventory = smInventory
+	logger.Info("service map inventory", "inventory", string(smInventory))
 
 	// Keep looking for a Prometheus we could not find at boot, and point the
 	// client at the first one that appears. Everything downstream reads the URL
 	// per request, so no restart and no re-registration is needed.
 	if watchForPrometheus && typedKube != nil {
 		g.Go(func() error {
-			svcdiscover.WatchUntilFound(gctx, typedKube, "", svcdiscover.PrometheusSelectors, promDiscoveryInterval, func(u string) {
+			svcdiscover.WatchUntilFound(gctx, rd.Typed, "", svcdiscover.PrometheusSelectors, promDiscoveryInterval, func(u string) {
 				promClient.SetURL(u)
-				logger.Info("prometheus discovered after startup; prometheus_* actions, rightsizing and service-map are now available", "url", redact.URL(u))
+				logger.Info("prometheus discovered after startup; prometheus_* actions, rightsizing and service-map now use it", "url", redact.URL(u))
 			})
+			return nil
+		})
+	}
+
+	// Probe ClickHouse's Prometheus query API until it holds node-agent data
+	// or a Prometheus is discovered, whichever comes first.
+	if chPromQL != "" {
+		g.Go(func() error {
+			watchClickHousePromQL(gctx, promClient, chPromQL, cfg.TimeSeriesCluster, promDiscoveryInterval, logger)
 			return nil
 		})
 	}
@@ -944,7 +1082,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// without a typed client the correction falls back to the alert's own
 		// labels, and the backend corrects what reaches it either way.
 		if typedKube != nil {
-			fwd.SetNodeLocator(newNodeLocator(typedKube))
+			fwd.SetNodeLocator(newNodeLocator(rd.Typed))
 		}
 		fwd.OnShed = func(source string) { mreg.ForwardShed.WithLabelValues(source).Inc() }
 		fwd.OnForward = mreg.OnAlertForwarded
@@ -971,6 +1109,36 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				"namespaces", triggers.ConfigMapExcludedNamespaces)
 		}
 		specs := triggers.Builtins()
+		// Custom resources an operator listed get a change matcher each. They
+		// are resolved now, before the engine is built, because a matcher
+		// needs the Kind discovery reports and the engine's matchers are
+		// fixed once it is built.
+		var customResources []k8swatch.ResolvedCustomResource
+		if cfg.K8sWatchCustomResourcesErr != nil {
+			logger.Warn("K8S_WATCH_CUSTOM_RESOURCES ignored", "err", cfg.K8sWatchCustomResourcesErr)
+		}
+		if len(cfg.K8sWatchCustomResources) > 0 {
+			switch {
+			case !cfg.K8sWatchEnabled:
+				logger.Warn("K8S_WATCH_CUSTOM_RESOURCES ignored: it needs K8S_WATCH_ENABLED")
+			case typedKube == nil || dynamicKube == nil:
+				logger.Warn("K8S_WATCH_CUSTOM_RESOURCES ignored: no Kubernetes client")
+			default:
+				entries := make([]k8swatch.CustomResourceEntry, 0, len(cfg.K8sWatchCustomResources))
+				for _, e := range cfg.K8sWatchCustomResources {
+					entries = append(entries, k8swatch.CustomResourceEntry{
+						Group: e.Group, Resource: e.Resource, Version: e.Version, DiffPaths: e.DiffPaths,
+					})
+				}
+				customResources = k8swatch.ResolveCustomResources(gctx, rd.Typed.Discovery(), rd.Dynamic,
+					cfg.K8sWatchNamespace, entries, mreg, logger)
+				for _, r := range customResources {
+					specs = append(specs, triggers.CustomResourceChangeMatcher(r.Kind, r.GVR.Group, r.DiffPaths))
+					logger.Info("k8s watch: watching custom resource changes",
+						"kind", r.QualifiedKind(), "version", r.GVR.Version, "diff_paths", r.DiffPaths)
+				}
+			}
+		}
 		// TRIGGER_RATE_LIMITS lets an operator shorten a matcher's suppression
 		// window without a new image. Applied before NewEngine so the engine
 		// never sees the compiled-in default for an overridden matcher.
@@ -987,9 +1155,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		}
 		eng := triggers.NewEngine(specs, time.Now()).WithLogger(logger)
 		if typedKube != nil {
-			eventsLister := newK8sEventsLister(typedKube)
+			eventsLister := newK8sEventsLister(rd.Typed)
 			if cfg.TriggerEventsCache {
-				cached, err := newCachedEventsLister(typedKube, eventsLister)
+				cached, err := newCachedEventsLister(rd.Typed, eventsLister)
 				if err != nil {
 					logger.Warn("events cache unavailable; evidence tables use live List calls", "err", err)
 				} else {
@@ -1005,7 +1173,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			// Service's selector against live pods + workload templates.
 			// Without it (no K8s client) that matcher never fires. The
 			// dynamic client (nilable) adds the Argo Rollouts template sweep.
-			eng = eng.WithServiceBackendsLister(newServiceBackendsLister(typedKube, dynamicKube))
+			eng = eng.WithServiceBackendsLister(newServiceBackendsLister(rd.Typed, rd.Dynamic))
 		}
 		fwd.Engine = &triggerAdapter{e: eng}
 		logger.Info("trigger engine enabled", "matcher_count", len(specs))
@@ -1024,8 +1192,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				},
 			}, fwd, eng.Handles, mreg, logger)
 			kw.RegisterShared(sharedFactory)
-			kw.RegisterOwn(typedKube)
-			kw.RegisterRollouts(gctx, typedKube, dynamicKube)
+			kw.RegisterOwn(rd.Typed)
+			kw.RegisterRollouts(gctx, rd.Typed, rd.Dynamic)
+			kw.RegisterCustomResources(rd.Dynamic, customResources)
 			g.Go(func() error {
 				logger.Info("starting k8s watch (kubewatch posts are ignored)")
 				if err := kw.Run(gctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -1037,6 +1206,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		mux := http.NewServeMux()
 		mux.Handle("/", fwd.Mux())
 		mux.Handle("/metrics", mreg.Handler())
+		mux.HandleFunc("/readyz", readyzHandler(ids))
 		// pprof: the runner exhibits transient heap bursts (live heap stays
 		// small, heap_sys spikes to >1.5GB then releases). Expose the
 		// standard profiles so `go tool pprof` can attribute allocations —
@@ -1142,7 +1312,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		var k8sServerVersion string
 		if typedKube != nil {
 			detectCtx, detectCancel := context.WithTimeout(gctx, 10*time.Second)
-			providerInfo = telemetry.DetectProvider(detectCtx, typedKube, logger)
+			providerInfo = telemetry.DetectProvider(detectCtx, rd.Typed, logger)
 			detectCancel()
 			logger.Info("cluster provider detected",
 				"provider", providerInfo.Provider,
@@ -1155,7 +1325,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			// (Provider/Version)" cell; stays "GKE /" without it. Stable
 			// per cluster lifetime; cached on the Service struct and
 			// emitted on every tick.
-			if serverVersion, err := typedKube.Discovery().ServerVersion(); err != nil {
+			if serverVersion, err := rd.Typed.Discovery().ServerVersion(); err != nil {
 				logger.Warn("k8s server version fetch failed", "err", err)
 			} else {
 				k8sServerVersion = serverVersion.GitVersion
@@ -1171,7 +1341,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		promRuleClusterWrite := false
 		if alertRuleLocatorWrites {
 			rbacCtx, rbacCancel := context.WithTimeout(gctx, 10*time.Second)
-			promRuleClusterWrite = telemetry.CanUpdatePrometheusRulesClusterWide(rbacCtx, typedKube, logger)
+			promRuleClusterWrite = telemetry.CanUpdatePrometheusRulesClusterWide(rbacCtx, wr.Typed, logger)
 			rbacCancel()
 			logger.Info("prometheusrule write capability", "cluster_wide", promRuleClusterWrite)
 		}
@@ -1195,12 +1365,13 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				defer probeCancel()
 				probeClient := &http.Client{Timeout: 5 * time.Second}
 				logsProvider, logsURL, logsOK, logsErr, logCfg := probeLogsProvider(probeCtx, cfg)
-				as := telemetry.DetectAutoScaler(probeCtx, typedKube, providerInfo.Provider, logger)
+				as := telemetry.DetectAutoScaler(probeCtx, rd.Typed, providerInfo.Provider, logger)
 				clickhouseStatus, clickhouseErr := probeClickhouse(probeCtx, probeClient, clickhouseHost, clickhousePort)
 				chLogsPresent, chLogsErr, chLogsTable := clickhouseLogsStatus(probeCtx, queryCh, cfg.ClickHouseLogsDatabase, cfg.ClickHouseLogsTable)
 				promConnected, promErr := prometheusConnected(probeCtx, promClient, logger)
 				return telemetry.Datasources{
 					PrometheusURL:              promClient.URL(),
+					PrometheusBackend:          promBackend(promClient, chPromQL),
 					AlertManagerURL:            cfg.AlertManagerURL,
 					LokiURL:                    cfg.LokiURL,
 					LogsProvider:               logsProvider,
@@ -1210,7 +1381,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 					LogProviderConfig:          logCfg,
 					PrometheusConnected:        promConnected,
 					PrometheusConnectedError:   promErr,
-					NodeAgentCount:             queryNodeAgentCount(probeCtx, promClient, logger),
+					NodeAgentCount:             queryNodeAgentCount(probeCtx, promClient, nodeAgentCountQuery(promBackend(promClient, chPromQL), cfg.TimeSeriesCluster), logger),
 					PrometheusRetentionTime:    telemetry.PrometheusRetention(probeCtx, promClient, logger),
 					PrometheusAdditionalLabels: promExtraLabels,
 					TraceTable:                 traceTable,
@@ -1235,6 +1406,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 					AutoScalerNamespace:        as.Namespace,
 					AlertRuleLocatorWrites:     alertRuleLocatorWrites,
 					PrometheusRuleClusterWrite: promRuleClusterWrite,
+
+					RelaySignatureVerification:   relayVerifier.Enabled(),
+					WriteActionsRequireSignature: writesNeedSignature,
+
+					IdentityMode:     identityMode(ids),
+					IdentityProblems: identityProblems(ids),
 				}
 			},
 			LightActions: func() []string {
@@ -1278,7 +1455,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	if cfg.DiscoveryEnabled {
 		discoverySink := discovery.NewSink(cfg.BackendEndpoint, cfg.AuthSecretKey, cfg.AccountID, cfg.ClusterName, logger)
 		discoverySink.Metrics = mreg
-		discSvc := discovery.NewServiceWithFactory(typedKube, discoverySink, sharedFactory, cfg.DiscoveryResync, logger)
+		discSvc := discovery.NewServiceWithFactory(rd.Typed, discoverySink, sharedFactory, cfg.DiscoveryResync, logger)
 		discSvc.SetOptions(discovery.Options{
 			SnapshotBatching:  cfg.DiscoverySnapshotBatching,
 			BatchSize:         cfg.DiscoveryBatchSize,
@@ -1292,7 +1469,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		if dynamicKube != nil {
 			// Argo Rollouts inventory. No-ops (with a log) when the Rollout CRD
 			// is not served or the rollouts RBAC is absent.
-			discSvc.RegisterRollouts(gctx, dynamicKube)
+			discSvc.RegisterRollouts(gctx, rd.Dynamic)
 		}
 		g.Go(func() error {
 			logger.Info("starting discovery", "resync", cfg.DiscoveryResync)
@@ -1307,7 +1484,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// cluster. The Prometheus source skips itself while no URL is known.
 		var kubeForRules *kube.Client
 		if dynamicKube != nil {
-			kubeForRules = kube.NewClient(dynamicKube, typedKube)
+			kubeForRules = kube.NewClient(rd.Dynamic, rd.Typed)
 		}
 		ar := &discovery.AlertRulesCollector{
 			Prom:   promClient,
@@ -1416,20 +1593,18 @@ func prometheusConnected(ctx context.Context, c *prometheus.Client, logger *slog
 }
 
 // queryNodeAgentCount
-// (lines 246-264). Counts pods that match the upstream nudgebee node-agent
-// job regex; the daemonset reports `up{job=~"...nudgebee(-.*)?-node-agent"}`
-// per-pod, so len(result) is the count. Returns 0 on any error so the UI
+// (lines 246-264). Runs q (nodeAgentCountQuery), which returns one series per
+// node agent, so len(result) is the count. Returns 0 on any error so the UI
 // shows Disconnected rather than panicking the telemetry tick.
 //
 // Note: the legacy query embeds `__CLUSTER__` for multi-cluster Prom setups;
 // __CLUSTER__ is replaced upstream by the relay before queries reach the
 // agent. Our local probe runs against the agent's own cluster so we drop
 // the token entirely.
-func queryNodeAgentCount(ctx context.Context, c *prometheus.Client, logger *slog.Logger) int {
+func queryNodeAgentCount(ctx context.Context, c *prometheus.Client, q string, logger *slog.Logger) int {
 	if c == nil || c.URL() == "" {
 		return 0
 	}
-	const q = `up{job=~"(.+/)?nudgebee(-.*)?-node-agent"}`
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	raw, err := c.Query(cctx, q, "", "")
@@ -1823,4 +1998,53 @@ func kindSet(kinds []string) map[string]bool {
 		m[k] = true
 	}
 	return m
+}
+
+// isWriteHTTPMethod marks http_proxy_request calls other than GET/HEAD as
+// writes. An absent method is GET (httpproxy's default). Exact match: the
+// proxy sends the method as given, so "get" is not treated as GET.
+func isWriteHTTPMethod(params map[string]any) bool {
+	method, _ := params["method"].(string)
+	switch method {
+	case "", http.MethodGet, http.MethodHead:
+		return false
+	}
+	return true
+}
+
+// isWriteKubectlCommand marks a kubectl_command_executor command as a write
+// when the read-only executor would refuse it.
+func isWriteKubectlCommand(params map[string]any) bool {
+	command, _ := params["command"].(string)
+	// identity=write runs the command as the writer whatever the parser says,
+	// so it needs the same signature as a write.
+	return !kube.IsReadOnlyCommand(command) || kube.IsWriteIdentityHint(params)
+}
+
+// isRightsizingApply marks a continuous_rightsizing run as a write unless its
+// settings make it recommend_only.
+func isRightsizingApply(params map[string]any) bool {
+	return !rightsize.IsRecommendOnly(params)
+}
+
+// sortedNames lists the keys of m in order, for a stable log line.
+func sortedNames[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// truthy reads a boolean action parameter sent as a JSON boolean or as the
+// string "true".
+func truthy(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return strings.EqualFold(strings.TrimSpace(t), "true")
+	}
+	return false
 }

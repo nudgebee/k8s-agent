@@ -2,15 +2,19 @@
 //
 // Env vars (chart-compatibility names):
 //
-//	NUDGEBEE_AUTH_SECRET_KEY   - shared secret for relay Basic-Auth and HMAC
+//	NUDGEBEE_AUTH_SECRET_KEY   - shared secret for relay and backend Basic-Auth
 //	WEBSOCKET_RELAY_ADDRESS    - relay /register URL (ws:// or wss://)
 //	NUDGEBEE_ENDPOINT          - backend HTTP base URL (for discovery/alert forward)
 //	ACCOUNT_ID                 - tenant account id (sent in greeting; informational)
 //	CLUSTER_NAME               - cluster name (informational)
+//	TIMESERIES_CLUSTER         - cluster label on ClickHouse's TimeSeries data; filters
+//	                             PromQL sent to ClickHouse (empty = no filter)
 package config
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strconv"
@@ -24,6 +28,10 @@ type Config struct {
 	BackendEndpoint string
 	AccountID       string
 	ClusterName     string
+	// TimeSeriesCluster is the cluster label the collector puts on the
+	// node-agent metrics it writes to ClickHouse's TimeSeries table. Kept
+	// apart from ClusterName, which the runner also reports to the backend.
+	TimeSeriesCluster string
 
 	// Optional datasource URLs. Empty = subsystem disabled.
 	PrometheusURL     string
@@ -32,6 +40,12 @@ type Config struct {
 	LokiHeaders       string
 	LokiUsername      string // optional Basic-Auth (LOKI_USERNAME)
 	LokiPassword      string // optional Basic-Auth (LOKI_PASSWORD)
+
+	// PrometheusDiscoveryEnabled false stops the runner looking for a
+	// Prometheus Service in the cluster, at startup and afterwards, so only
+	// PROMETHEUS_URL is used. Without one, PromQL can then go to ClickHouse
+	// even in a cluster that runs a Prometheus of its own.
+	PrometheusDiscoveryEnabled bool
 
 	// Prometheus managed-provider auth (mirrors the legacy prometrix configs).
 	// Coralogix uses a `token` header; AWS signs each request with SigV4;
@@ -160,6 +174,13 @@ type Config struct {
 	// watch, lower-case (nil: every kind a matcher reads).
 	K8sWatchNamespace string
 	K8sWatchKinds     []string
+	// K8sWatchCustomResources are the custom resources whose changes the
+	// runner's watch reports (configuration_change Findings with a diff).
+	// From K8S_WATCH_CUSTOM_RESOURCES, a JSON list; see
+	// ParseK8sWatchCustomResources. K8sWatchCustomResourcesErr is why the
+	// value was rejected, for main to log; the list is then empty.
+	K8sWatchCustomResources    []K8sWatchCustomResource
+	K8sWatchCustomResourcesErr error
 	// TriggerEventsCache serves the evidence tables on a matched Finding
 	// (recent subject / node / namespace events) from a trimmed Event
 	// informer instead of three API List calls per match. Default true.
@@ -206,6 +227,23 @@ type Config struct {
 	ScannerNamespace      string
 	ScannerServiceAccount string
 
+	// ScriptServiceAccount is the account pod_script_run_enricher pods run as
+	// (the chart's <release>-script: cluster reads, no writes). Empty on a chart that
+	// predates it; main then falls back to ScannerServiceAccount.
+	ScriptServiceAccount string
+	// ScriptWriteServiceAccount is the account a signed script request with
+	// cluster_access=write runs as. Empty unless runner.scriptPods.allowWrite.
+	ScriptWriteServiceAccount string
+
+	// RunnerIdentityMode "split" makes each Kubernetes call as the reader,
+	// exec or writer ServiceAccount (pkg/identity). Set by the chart only when
+	// it renders those accounts; anything else = every call as the runner.
+	RunnerIdentityMode   string
+	ReaderServiceAccount string
+	// Exec/WriterServiceAccount are empty when the chart disabled them.
+	ExecServiceAccount   string
+	WriterServiceAccount string
+
 	// ScannerAutoCopyPullSecrets lets image scans pull private images by copying
 	// the scanned workload's imagePullSecrets into the scanner namespace. On by
 	// default: the node-local image copy a scan reuses is routinely gone by scan
@@ -216,18 +254,27 @@ type Config struct {
 	ScannerAutoCopyPullSecrets bool
 
 	// PodExecEnabled (group D): pod_bash_enricher / pod_script_run_enricher.
-	// MUST be paired with RSA partial-keys auth in production.
 	PodExecEnabled bool
 
+	// PodScriptRunRequireSignature stops accepting unsigned
+	// pod_script_run_enricher requests even when RELAY_SIGNING_PUBLIC_KEY is
+	// not set (in which case none get through). With the key set,
+	// WriteActionsRequireSignature already covers it.
+	PodScriptRunRequireSignature bool
+
+	// WriteActionsRequireSignature makes the light actions that change the
+	// cluster (scan Jobs, alert rules, continuous rightsizing, script pods,
+	// kubectl writes, non-GET HTTP proxy calls) need a valid relay signature.
+	// Takes effect only when RELAY_SIGNING_PUBLIC_KEY is set: without the key
+	// the agent cannot verify any signature, so those actions stay unsigned.
+	// On by default; false is the escape hatch for a keyed agent whose writes
+	// fail verification (clock skew, a stale key after rotation).
+	WriteActionsRequireSignature bool
+
 	// MutateEnabled (group D): delete_pod / cordon / uncordon / rollout_restart.
-	// MUST be paired with RSA partial-keys auth in production.
+	// These need a valid relay signature (except the alert-rule light actions).
 	MutateEnabled   bool
 	AlertManagerURL string
-
-	// RSA private key for the partial-keys auth path. PEM-encoded file path.
-	// When unset, partial-keys auth is disabled — mutate/podexec actions
-	// fall back to HMAC signature only.
-	RSAPrivateKeyPath string
 
 	// RelaySigningPublicKey is the relay-server's global Ed25519 PUBLIC key(s)
 	// (comma/whitespace-separated for rotation). When set, the agent verifies
@@ -252,6 +299,11 @@ type Config struct {
 	// logs how the ClickHouse map differs). Needs the collector's node-agent
 	// metrics pipeline writing into ClickHouse.
 	ServiceMapSource string
+	// ServiceMapInventory is where service_map gets pods, readiness, replicas,
+	// labels and services: "prometheus" (default, the kube_* queries) or
+	// "kubernetes" (the runner's informer cache; needs discovery or the k8s
+	// watch running).
+	ServiceMapInventory string
 
 	// Where logs are written in that ClickHouse, for the logs health check. The
 	// chart sets these from the bundled collector's exporter config. Unset (the
@@ -281,12 +333,16 @@ func FromEnv() (*Config, error) {
 		BackendEndpoint:       os.Getenv("NUDGEBEE_ENDPOINT"),
 		AccountID:             os.Getenv("ACCOUNT_ID"),
 		ClusterName:           os.Getenv("CLUSTER_NAME"),
+		TimeSeriesCluster:     os.Getenv("TIMESERIES_CLUSTER"),
 		PrometheusURL:         os.Getenv("PROMETHEUS_URL"),
 		PrometheusHeaders:     os.Getenv("PROMETHEUS_HEADERS"), // matches runner.yaml secret
 		LokiURL:               os.Getenv("LOKI_URL"),
 		LokiHeaders:           os.Getenv("LOKI_EXTRA_HEADER"), // matches runner.yaml secret
 		LokiUsername:          os.Getenv("LOKI_USERNAME"),
 		LokiPassword:          os.Getenv("LOKI_PASSWORD"),
+
+		PrometheusDiscoveryEnabled: envBool("PROMETHEUS_DISCOVERY_ENABLED", true),
+
 		// Prometheus managed-provider auth. Defaults mirror the legacy
 		// prometrix env handling (utils.py): AWS service defaults to "aps",
 		// Azure resource/endpoints have the same fallbacks.
@@ -371,10 +427,18 @@ func FromEnv() (*Config, error) {
 		GetResourceUnscopedConcurrency: envInt("GET_RESOURCE_UNSCOPED_CONCURRENCY", 2),
 		KubectlAllowWrite:              envBool("KUBECTL_ALLOW_WRITE", false),
 		PodExecEnabled:                 envBool("PODEXEC_ENABLED", true),
-		// Off by default — these need extra config (RSA key, scanner SA, GCP ADC):
-		ScannersEnabled:       envBool("SCANNERS_ENABLED", false),
-		ScannerNamespace:      cmp(os.Getenv("SCANNER_NAMESPACE"), "nudgebee-agent"),
-		ScannerServiceAccount: os.Getenv("SCANNER_SERVICE_ACCOUNT"),
+		PodScriptRunRequireSignature:   envBool("POD_SCRIPT_RUN_REQUIRE_SIGNATURE", false),
+		WriteActionsRequireSignature:   envBool("WRITE_ACTIONS_REQUIRE_SIGNATURE", true),
+		// Off by default — these need extra config (scanner SA, GCP ADC):
+		ScannersEnabled:           envBool("SCANNERS_ENABLED", false),
+		ScannerNamespace:          cmp(os.Getenv("SCANNER_NAMESPACE"), "nudgebee-agent"),
+		ScannerServiceAccount:     os.Getenv("SCANNER_SERVICE_ACCOUNT"),
+		ScriptServiceAccount:      os.Getenv("SCRIPT_SERVICE_ACCOUNT"),
+		ScriptWriteServiceAccount: os.Getenv("SCRIPT_WRITE_SERVICE_ACCOUNT"),
+		RunnerIdentityMode:        os.Getenv("RUNNER_IDENTITY_MODE"),
+		ReaderServiceAccount:      os.Getenv("READER_SERVICE_ACCOUNT"),
+		ExecServiceAccount:        os.Getenv("EXEC_SERVICE_ACCOUNT"),
+		WriterServiceAccount:      os.Getenv("WRITER_SERVICE_ACCOUNT"),
 		// On by default: an image scan runs the target image as its own container,
 		// and the node-local copy it relies on is routinely gone by scan time
 		// (containerd GCs the image record, the workload rolled, a spot node was
@@ -386,7 +450,6 @@ func FromEnv() (*Config, error) {
 		ScannerAutoCopyPullSecrets: envBool("SCANNER_AUTO_COPY_PULL_SECRETS", true),
 		MutateEnabled:              envBool("MUTATE_ENABLED", false),
 		AlertManagerURL:            os.Getenv("ALERTMANAGER_URL"),
-		RSAPrivateKeyPath:          os.Getenv("RSA_PRIVATE_KEY_PATH"),
 		GCPEnabled:                 envBool("GCP_ENABLED", false),
 		GCPProjectID:               os.Getenv("GCP_PROJECT_ID"),
 		ClickHouseEnabled:          envBool("CLICKHOUSE_ENABLED", true),
@@ -397,11 +460,13 @@ func FromEnv() (*Config, error) {
 		ClickHouseDB:               cmp(os.Getenv("CLICKHOUSE_DB"), "default"),
 		ClickHouseSSL:              envBool("CLICKHOUSE_SSL_ENABLED", false),
 		ServiceMapSource:           cmp(os.Getenv("SERVICE_MAP_SOURCE"), "prometheus"),
+		ServiceMapInventory:        cmp(os.Getenv("SERVICE_MAP_INVENTORY"), "prometheus"),
 		ClickHouseLogsTable:        cmp(os.Getenv("CLICKHOUSE_LOGS_TABLE"), "otel_logs"),
 		ClickHouseLogsCollected:    envBool("CLICKHOUSE_LOGS_COLLECTED", false),
 		ClickHouseReaderUser:       os.Getenv("CLICKHOUSE_READER_USER"),
 	}
 	c.ClickHouseLogsDatabase = cmp(os.Getenv("CLICKHOUSE_LOGS_DATABASE"), c.ClickHouseDB)
+	c.K8sWatchCustomResources, c.K8sWatchCustomResourcesErr = ParseK8sWatchCustomResources(os.Getenv("K8S_WATCH_CUSTOM_RESOURCES"))
 	// Azure token endpoint defaults to the tenant-scoped login URL, mirroring
 	// the legacy f-string default (utils.py).
 	if c.AzureTokenEndpoint == "" {
@@ -476,6 +541,45 @@ func parseDuration(s string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+// K8sWatchCustomResource is one entry of K8S_WATCH_CUSTOM_RESOURCES.
+type K8sWatchCustomResource struct {
+	Group    string `json:"group"`
+	Resource string `json:"resource"`
+	// Version is optional; empty means the API server's preferred version
+	// at runner start.
+	Version string `json:"version,omitempty"`
+	// DiffPaths are the top-level fields diffed and sent; empty means
+	// ["spec"].
+	DiffPaths []string `json:"diffPaths,omitempty"`
+}
+
+// ParseK8sWatchCustomResources parses K8S_WATCH_CUSTOM_RESOURCES. Empty is no
+// entries. Malformed JSON, an entry without a group or resource, or a
+// diffPaths entry naming metadata (always sent) or a nested path is an error,
+// and no entries are returned: an operator who listed resources must see the
+// value refused, not watch a subset of it.
+func ParseK8sWatchCustomResources(s string) ([]K8sWatchCustomResource, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	var out []K8sWatchCustomResource
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, fmt.Errorf("K8S_WATCH_CUSTOM_RESOURCES is not a JSON list: %w", err)
+	}
+	for i, e := range out {
+		if strings.TrimSpace(e.Group) == "" || strings.TrimSpace(e.Resource) == "" {
+			return nil, fmt.Errorf("K8S_WATCH_CUSTOM_RESOURCES[%d]: group and resource are required", i)
+		}
+		for _, p := range e.DiffPaths {
+			if p == "" || p == "metadata" || p == "apiVersion" || p == "kind" || strings.ContainsAny(p, ".[") {
+				return nil, fmt.Errorf("K8S_WATCH_CUSTOM_RESOURCES[%d]: diffPaths entry %q must be a top-level field other than metadata, apiVersion and kind", i, p)
+			}
+		}
+	}
+	return out, nil
 }
 
 // ParseTriggerRateLimits parses a "name=duration,name=duration" string into

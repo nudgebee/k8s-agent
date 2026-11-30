@@ -206,8 +206,31 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     {{- end }}
     - name: SCANNER_NAMESPACE
       value: {{ .Release.Namespace }}
+    # Script pods and scan Jobs run as their own read-only accounts, not as
+    # the runner (templates/script-scanner-service-accounts.yaml).
     - name: SCANNER_SERVICE_ACCOUNT
-      value: {{ include "nudgebee-agent.fullname" . }}-runner-service-account
+      value: {{ include "nudgebee-agent.fullname" . }}-scanner
+    - name: SCRIPT_SERVICE_ACCOUNT
+      value: {{ include "nudgebee-agent.fullname" . }}-script
+    {{- if .Values.runner.splitIdentities }}
+    # Runner identities (templates/runner-identities.yaml).
+    - name: RUNNER_IDENTITY_MODE
+      value: split
+    - name: READER_SERVICE_ACCOUNT
+      value: {{ include "nudgebee-agent.fullname" . }}-runner-reader
+    {{- if include "nudgebee-agent.execIdentityEnabled" . }}
+    - name: EXEC_SERVICE_ACCOUNT
+      value: {{ include "nudgebee-agent.fullname" . }}-runner-exec
+    {{- end }}
+    {{- if include "nudgebee-agent.writerIdentityEnabled" . }}
+    - name: WRITER_SERVICE_ACCOUNT
+      value: {{ include "nudgebee-agent.fullname" . }}-runner-writer
+    {{- end }}
+    {{- end }}
+    {{- if .Values.runner.scriptPods.allowWrite }}
+    - name: SCRIPT_WRITE_SERVICE_ACCOUNT
+      value: {{ include "nudgebee-agent.fullname" . }}-script-write
+    {{- end }}
     # SCANNER_AUTO_COPY_PULL_SECRETS lets an image scan pull a private workload
     # image by copying that workload's imagePullSecrets into this namespace for
     # the life of the scan Job. Opt-in: it needs read access to registry
@@ -280,6 +303,10 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     - name: K8S_WATCH_MAX_PENDING
       value: {{ .maxPending | quote }}
     {{- end }}
+    {{- with .customResources }}
+    - name: K8S_WATCH_CUSTOM_RESOURCES
+      value: {{ include "nudgebee-agent.k8sWatchCustomResources" $ | quote }}
+    {{- end }}
     {{- end }}
     {{- end }}
     {{- if .Values.runner.profilerImage }}
@@ -294,12 +321,11 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     # cordon, rollout_restart, PrometheusRule CRUD, AlertManager silences,
     # Loki rules, ...). The auth boundary lives inside the runner — only
     # the explicitly-allowlisted light actions accept unsigned requests;
-    # every other mutate action falls through to the validator's
-    # HMAC/RSA-partial-keys path and is rejected without a signed request.
-    # So enabling the subsystem here does NOT loosen the security posture
-    # on installations that omit `.Values.rsa`; it only makes the
-    # light-action carve-outs (currently create_or_replace_alert_rule /
-    # delete_alert_rule) reachable end-to-end.
+    # every other mutate action needs a valid relay signature. So enabling
+    # the subsystem here does NOT loosen the security posture; it only makes
+    # the light-action carve-outs (currently create_or_replace_alert_rule /
+    # delete_alert_rule, which also need a signature when the relay key is
+    # set) reachable end-to-end.
     #
     # Operators who want a strictly read-only deployment can set
     # `runner.mutateEnabled: false`. The `eq ... false` pattern is
@@ -307,25 +333,30 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     # unset and re-enable the subsystem.
     - name: MUTATE_ENABLED
       value: {{ if eq .Values.runner.mutateEnabled false }}"false"{{ else }}"true"{{ end }}
+    {{- if .Values.runner.podScriptRunRequireSignature }}
+    - name: POD_SCRIPT_RUN_REQUIRE_SIGNATURE
+      value: "true"
+    {{- end }}
+    # Writes through light actions need a valid relay signature when the relay
+    # key below is set. `eq ... false` so an explicit false is honoured.
+    - name: WRITE_ACTIONS_REQUIRE_SIGNATURE
+      value: {{ if eq .Values.runner.writeActionsRequireSignature false }}"false"{{ else }}"true"{{ end }}
     # KUBECTL_ALLOW_WRITE lifts the runner's read-only verb allowlist on
     # kubectl_command_executor. Gated by runner.enableWritePermissions — the
     # SAME switch that grants the service account its write RBAC — so the
     # runner allowlist and the cluster RBAC move together. Default (false)
     # keeps kubectl strictly read-only; mutating verbs (scale/patch/delete/...)
     # are rejected and routed to the signed pkg/mutate actions instead. When
-    # true, mutating kubectl runs over the unsigned, relay-secret-gated light
-    # action path — the operator granting write RBAC opts into that posture.
+    # true, mutating kubectl commands need a valid relay signature if the
+    # relay key below is set (read commands never do); without the key they
+    # run unsigned — the operator granting write RBAC opts into that posture.
     - name: KUBECTL_ALLOW_WRITE
       value: {{ if .Values.runner.enableWritePermissions }}"true"{{ else }}"false"{{ end }}
-    {{- if .Values.rsa }}
-    - name: RSA_PRIVATE_KEY_PATH
-      value: /etc/nudgebee/auth/prv
-    {{- end }}
     {{- if .Values.runner.nudgebee.relay_signing_public_key }}
     # Relay Ed25519 public key — the agent verifies relay-signed requests with
-    # it and authorizes UI-triggered workload mutations. A valid relay signature
-    # is required for mutations; reads always fall back to the light-action path,
-    # so this is purely additive.
+    # it. With it set, mutations and the write light actions need a valid relay
+    # signature (runner.writeActionsRequireSignature); reads always fall back
+    # to the light-action path.
     - name: RELAY_SIGNING_PUBLIC_KEY
       value: {{ .Values.runner.nudgebee.relay_signing_public_key | quote }}
     {{- end }}
@@ -384,6 +415,12 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     - name: CLICKHOUSE_LOGS_COLLECTED
       value: "true"
     {{- end }}
+    {{- with include "nudgebee-agent.timeseriesCluster" . }}
+    {{- if not (has "TIMESERIES_CLUSTER" $envVarNames) }}
+    - name: TIMESERIES_CLUSTER
+      value: {{ . | quote }}
+    {{- end }}
+    {{- end }}
     {{- end }}
     {{- /*
     Password source, in precedence order: runner.clickhouse_password (lands in
@@ -425,12 +462,10 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
   {{- if .Values.runner.additional_env_froms }}
   {{ toYaml .Values.runner.additional_env_froms | nindent 2 }}
   {{- end }}
+  {{- with .Values.runner.extraVolumeMounts }}
   volumeMounts:
-    - name: auth-config-secret
-      mountPath: /etc/nudgebee/auth
-    {{- with .Values.runner.extraVolumeMounts }}
     {{- toYaml . | nindent 4 }}
-    {{- end }}
+  {{- end }}
   lifecycle:
     preStop:
       exec:
@@ -468,14 +503,10 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
 Runner volumes template. Invoked with root context.
 */}}
 {{- define "nudgebee.runner.volumes" -}}
+{{- with .Values.runner.extraVolumes }}
 volumes:
-  - name: auth-config-secret
-    secret:
-      secretName: {{ include "nudgebee-agent.fullname" . }}-auth-config-secret
-      optional: true
-  {{- with .Values.runner.extraVolumes }}
   {{- toYaml . | nindent 2 }}
-  {{- end }}
+{{- end }}
 {{- end }}
 
 {{/*
@@ -650,6 +681,29 @@ admin-password
 {{- end -}}
 
 {{/*
+<release>-<name>, or the release name alone when it already contains <name>, as
+the Bitnami subchart's common.names.fullname did. Takes (list <root> <name>).
+*/}}
+{{- define "nudgebee-agent.clickhouse.releaseName" -}}
+{{- $release := (index . 0).Release.Name -}}
+{{- $name := index . 1 -}}
+{{- if contains $name $release -}}
+{{- $release | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" $release $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The bundled ClickHouse's default name, from the release name alone. The
+collector's values use it: they render inside the subchart, which cannot see
+.Values.clickhouse and so cannot call clickhouse.servicename below.
+*/}}
+{{- define "nudgebee-agent.clickhouse.defaultName" -}}
+{{- include "nudgebee-agent.clickhouse.releaseName" (list . "clickhouse") -}}
+{{- end -}}
+
+{{/*
 ClickHouse fullname (Services, Secret, ConfigMaps, StatefulSet prefix). Same
 rules as the Bitnami subchart's common.names.fullname, so the names don't change.
 */}}
@@ -657,11 +711,37 @@ rules as the Bitnami subchart's common.names.fullname, so the names don't change
 {{- if .Values.clickhouse.fullnameOverride -}}
 {{- .Values.clickhouse.fullnameOverride | trunc 63 | trimSuffix "-" -}}
 {{- else -}}
-{{- $name := default "clickhouse" .Values.clickhouse.nameOverride -}}
-{{- if contains $name .Release.Name -}}
-{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
-{{- else -}}
-{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- include "nudgebee-agent.clickhouse.releaseName" (list . (default "clickhouse" .Values.clickhouse.nameOverride)) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Fails the render when ClickHouse's name, Secret or Secret key is changed but the
+collector still has the settings for the defaults: it could not start, while the
+install or upgrade reported success. Settings of the operator's own are left
+alone.
+*/}}
+{{- define "nudgebee-agent.clickhouse.validateCollector" -}}
+{{- $collector := index .Values "opentelemetry-collector" -}}
+{{- $default := include "nudgebee-agent.clickhouse.defaultName" . -}}
+{{- $service := include "nudgebee-agent.clickhouse.servicename" . -}}
+{{- $secret := include "nudgebee-agent.clickhouse.secretName" . -}}
+{{- $key := include "nudgebee-agent.clickhouse.secretKey" . -}}
+{{- $marker := "nudgebee-agent.clickhouse.defaultName" -}}
+{{- if and (ne $service $default) (contains $marker (toString (dig "config" "exporters" "clickhouse" "endpoint" "" $collector))) -}}
+{{- fail (printf "ClickHouse is named %q, but the collector still connects to %q: set opentelemetry-collector.config.exporters.clickhouse.endpoint" $service $default) -}}
+{{- end -}}
+{{- range $collector.extraEnvs -}}
+{{- if eq .name "CLICKHOUSE_PASSWORD" -}}
+{{- $name := toString (dig "valueFrom" "secretKeyRef" "name" "" .) -}}
+{{- $refKey := toString (dig "valueFrom" "secretKeyRef" "key" "" .) -}}
+{{- $isDefault := contains $marker $name -}}
+{{- if and $isDefault (ne $secret $default) -}}
+{{- fail (printf "The ClickHouse password is in Secret %q, but the collector still reads %q: set the CLICKHOUSE_PASSWORD entry of opentelemetry-collector.extraEnvs to Secret %q, key %q" $secret $default $secret $key) -}}
+{{- end -}}
+{{- if and (or $isDefault (eq $name $secret)) (ne $refKey $key) -}}
+{{- fail (printf "The ClickHouse password is under key %q of Secret %q, but the collector reads key %q: set the key of the CLICKHOUSE_PASSWORD entry of opentelemetry-collector.extraEnvs" $key $secret $refKey) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -684,6 +764,34 @@ value is doubled to keep the rendered YAML valid.
 */}}
 {{- define "nudgebee-agent.collectorQuoted" -}}
 {{- replace "'" "''" (toString .) -}}
+{{- end -}}
+
+{{/*
+collectorQuoted for a value that may itself hold a {{ }} reference, which is
+filled in first. Takes (list <collector chart context> <value>). Separate from
+collectorQuoted, whose callers a --reuse-values upgrade keeps.
+*/}}
+{{- define "nudgebee-agent.collectorValue" -}}
+{{- include "nudgebee-agent.collectorQuoted" (tpl (toString (index . 1)) (index . 0)) -}}
+{{- end -}}
+
+{{/*
+The cluster label the collector puts on the node-agent metrics it writes to
+ClickHouse's TimeSeries table, and the runner's TIMESERIES_CLUSTER, while
+clickhouse.timeseries is on: clickhouse.timeseries.clusterName, else the
+kube-system namespace's UID (unique per cluster, never changes). Empty when
+neither is known: lookup returns nothing under helm template (ArgoCD) and
+client-side dry runs. The runner's CLUSTER_NAME is left alone, as it also reports
+it to the backend.
+*/}}
+{{- define "nudgebee-agent.timeseriesCluster" -}}
+{{- if and (include "nudgebee-agent.clickhouse.installed" .) (dig "timeseries" "enabled" false .Values.clickhouse) -}}
+{{- $name := dig "timeseries" "clusterName" "" .Values.clickhouse -}}
+{{- if not $name -}}
+{{- $name = dig "metadata" "uid" "" (lookup "v1" "Namespace" "" "kube-system") -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -724,4 +832,408 @@ as on, as in the chart defaults.
 {{- end -}}
 {{- end -}}
 {{- join "," $kinds -}}
+{{- end }}
+
+{{/*
+Read-only (get/list/watch) cluster rules shared by the read-only runner
+ClusterRole (runner-service-account-readonly.yaml) and the
+script-scanner-read ClusterRole that script and scan pods run under
+(script-scanner-service-accounts.yaml).
+No Secrets, no write verbs. Emitted as list items indented two spaces.
+*/}}
+{{- define "nudgebee-agent.readOnlyClusterRules" }}
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+      - daemonsets
+      - deployments
+      - events
+      - namespaces
+      - persistentvolumes
+      - persistentvolumeclaims
+      - pods
+      - pods/status
+      - pods/log
+      - replicasets
+      - replicationcontrollers
+      - services
+      - serviceaccounts
+      - endpoints
+      - nodes
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "apiregistration.k8s.io"
+    resources:
+      - apiservices
+    verbs:
+      - get
+      - list
+
+  - apiGroups:
+      - "rbac.authorization.k8s.io"
+    resources:
+      - clusterroles
+      - clusterrolebindings
+      - roles
+      - rolebindings
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "autoscaling"
+    resources:
+      - horizontalpodautoscalers
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - apps
+    resources:
+      - daemonsets
+      - deployments
+      - deployments/scale
+      - replicasets
+      - replicasets/scale
+      - statefulsets
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - extensions
+    resources:
+      - daemonsets
+      - deployments
+      - deployments/scale
+      - ingresses
+      - replicasets
+      - replicasets/scale
+      - replicationcontrollers/scale
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - batch
+    resources:
+      - cronjobs
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "events.k8s.io"
+    resources:
+      - events
+    verbs:
+      - get
+      - list
+
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - ingresses
+      - networkpolicies
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "policy"
+    resources:
+      - poddisruptionbudgets
+      - podsecuritypolicies
+    verbs:
+      - get
+      - list
+
+  - apiGroups:
+      - "scheduling.k8s.io"
+    resources:
+      - priorityclasses
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "storage.k8s.io"
+    resources:
+      - storageclasses
+      - volumeattachments
+      - csidrivers
+      - csinodes
+      - csistoragecapacities
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "coordination.k8s.io"
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "discovery.k8s.io"
+    resources:
+      - endpointslices
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "node.k8s.io"
+    resources:
+      - runtimeclasses
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "admissionregistration.k8s.io"
+    resources:
+      - mutatingwebhookconfigurations
+      - validatingwebhookconfigurations
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "flowcontrol.apiserver.k8s.io"
+    resources:
+      - flowschemas
+      - prioritylevelconfigurations
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificates
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "monitoring.coreos.com"
+    resources:
+      - prometheusrules
+    verbs:
+      - get
+      - list
+
+  # ruleSelector discovery: the runner reads the Prometheus CR's
+  # spec.ruleSelector.matchLabels so UI-created PrometheusRules carry the
+  # labels prometheus-operator requires before it will load them. Read-only.
+  - apiGroups:
+      - "monitoring.coreos.com"
+    resources:
+      - prometheuses
+    verbs:
+      - get
+      - list
+
+  - apiGroups: ["metrics.k8s.io"]
+    resources:
+      - pods
+      - nodes
+    verbs: ["get", "list"]
+
+  # Argo Rollouts read permissions are granted unconditionally. An RBAC rule
+  # for an absent CRD is inert and becomes active the moment Argo Rollouts is
+  # installed (see runner-service-account.yaml for the full rationale).
+  - apiGroups:
+      - argoproj.io
+    resources:
+      - rollouts
+    verbs:
+      - get
+      - list
+      - watch
+
+  # Karpenter read permissions are granted unconditionally. An RBAC rule for
+  # an absent CRD is inert and becomes active the moment karpenter is
+  # installed (see runner-service-account.yaml for the full rationale).
+  - apiGroups:
+      - karpenter.sh
+    resources:
+      - nodepools
+      - nodepools/status
+      - nodeclaims
+      - nodeclaims/status
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - karpenter.k8s.aws
+    resources:
+      - ec2nodeclasses
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - karpenter.azure.com
+    resources:
+      - aksnodeclasses
+    verbs:
+      - get
+      - list
+      - watch
+
+{{- if .Capabilities.APIVersions.Has "snapshot.storage.k8s.io/v1/VolumeSnapshot" }}
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshots
+    verbs:
+      - get
+      - list
+      - watch
+{{- end }}
+{{- end }}
+
+{{/*
+OpenShift additions to the read-only rules: `use` on the agent SCCs and
+monitoring reads. Renders nothing unless openshift.enabled.
+*/}}
+{{- define "nudgebee-agent.openshiftReadOnlyClusterRules" }}
+{{- if .Values.openshift.enabled }}
+  - apiGroups:
+    - security.openshift.io
+    resources:
+    - securitycontextconstraints
+    verbs:
+    - use
+    resourceNames:
+    - {{ if .Values.openshift.createScc }}"{{ include "nudgebee-agent.fullname" . }}-scc"{{ else }}{{ .Values.openshift.sccName | quote }}{{ end }}
+{{- if .Values.openshift.createPrivilegedScc }}
+    - {{ include "nudgebee-agent.fullname" . }}-scc-privileged
+{{- end }}
+{{- if .Values.openshift.privilegedSccName }}
+    - {{ .Values.openshift.privilegedSccName }}
+{{- end }}
+  - apiGroups:
+    - monitoring.coreos.com
+    resources:
+    - servicemonitors
+    - prometheusrules
+    - alertmanagers
+    - silences
+    - podmonitors
+    verbs:
+    - get
+    - list
+    - watch
+{{- end }}
+{{- end }}
+
+{{/*
+Exec and writer identities exist only when split identities are on, the
+switch is on, and the runner is not read-only. Each returns "true" or "".
+*/}}
+{{- define "nudgebee-agent.execIdentityEnabled" -}}
+{{- if and .Values.runner.splitIdentities .Values.runner.exec.enabled (not .Values.runner.readOnly) }}true{{ end -}}
+{{- end }}
+{{- define "nudgebee-agent.writerIdentityEnabled" -}}
+{{- if and .Values.runner.splitIdentities .Values.runner.changes.enabled (not .Values.runner.readOnly) }}true{{ end -}}
+{{- end }}
+
+{{/*
+Read-only projection of runner.customClusterRoleRules for the reader: verbs
+reduced to get/list/watch (`*` becomes those three), Secrets, connect
+subresources (exec, attach, portforward, proxy of any resource) and any
+resource containing `*` removed, `*`-resource rules dropped,
+nonResourceURLs rules kept with `get`. Renders a YAML list or nothing.
+*/}}
+{{- define "nudgebee-agent.readerCustomRules" -}}
+{{- $readVerbs := list "get" "list" "watch" -}}
+{{- $blocked := list "secrets" "pods/exec" "pods/attach" "pods/portforward" "pods/proxy" "services/proxy" "nodes/proxy" -}}
+{{- $out := list -}}
+{{- range .Values.runner.customClusterRoleRules -}}
+{{- $ruleVerbs := .verbs | default list -}}
+{{- $verbs := list -}}
+{{- if has "*" $ruleVerbs -}}
+{{- $verbs = $readVerbs -}}
+{{- else -}}
+{{- range $ruleVerbs -}}{{- if has . $readVerbs -}}{{- $verbs = append $verbs . -}}{{- end -}}{{- end -}}
+{{- end -}}
+{{- if .nonResourceURLs -}}
+{{- if has "get" $verbs -}}{{- $out = append $out (dict "nonResourceURLs" .nonResourceURLs "verbs" (list "get")) -}}{{- end -}}
+{{- else if not (has "*" (.resources | default list)) -}}
+{{- $res := list -}}
+{{- range (.resources | default list) -}}
+{{- $sub := splitList "/" . | rest | join "/" -}}
+{{- if not (or (has . $blocked) (contains "*" .) (has $sub (list "exec" "attach" "portforward" "proxy")) (hasPrefix "secrets" (lower .))) -}}{{- $res = append $res . -}}{{- end -}}
+{{- end -}}
+{{- if and $res $verbs -}}
+{{- $r := dict "apiGroups" (.apiGroups | default (list "")) "resources" $res "verbs" $verbs -}}
+{{- if .resourceNames -}}{{- $_ := set $r "resourceNames" .resourceNames -}}{{- end -}}
+{{- $out = append $out $r -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $out }}{{ toYaml $out }}{{ end -}}
+{{- end }}
+
+{{/*
+runner.k8sWatch.customResources, validated, as the JSON the runner reads from
+K8S_WATCH_CUSTOM_RESOURCES. Refuses what runner.customResourceRead refuses
+(the core group, "*", secrets); the runner itself refuses kinds that can hold
+credentials, from one list in pkg/kube/secretpolicy.go.
+*/}}
+{{- define "nudgebee-agent.k8sWatchCustomResources" -}}
+{{- $out := list -}}
+{{- range $i, $e := .Values.runner.k8sWatch.customResources -}}
+{{- if not (kindIs "map" $e) -}}
+{{- fail (printf "runner.k8sWatch.customResources[%d] must be a map with group and resource" $i) -}}
+{{- end -}}
+{{- /* RBAC matches group and resource names exactly, and both are lower-case. */ -}}
+{{- $group := lower (toString (default "" $e.group)) -}}
+{{- $resource := lower (toString (default "" $e.resource)) -}}
+{{- if or (eq $group "") (eq $group "*") -}}
+{{- fail (printf "runner.k8sWatch.customResources[%d]: group %q is not allowed; list custom resources only" $i $group) -}}
+{{- end -}}
+{{- if or (eq $resource "") (eq $resource "*") (eq (lower $resource) "secrets") -}}
+{{- fail (printf "runner.k8sWatch.customResources[%d]: resource %q is not allowed" $i $resource) -}}
+{{- end -}}
+{{- $entry := dict "group" $group "resource" $resource -}}
+{{- with $e.version }}{{- $_ := set $entry "version" (toString .) -}}{{- end -}}
+{{- with $e.diffPaths }}
+{{- if not (kindIs "slice" .) -}}
+{{- fail (printf "runner.k8sWatch.customResources[%d].diffPaths must be a list" $i) -}}
+{{- end -}}
+{{- $_ := set $entry "diffPaths" . -}}
+{{- end -}}
+{{- $out = append $out $entry -}}
+{{- end -}}
+{{- toJson $out -}}
 {{- end }}

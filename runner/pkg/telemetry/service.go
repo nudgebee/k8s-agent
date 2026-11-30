@@ -68,25 +68,30 @@ type ActivityStats struct {
 	// jsonb `||` operator, so an omitted key would strand the last failure
 	// reason in the DB after the datasource recovers — an explicit "" is
 	// required to clear it.
-	PrometheusConnectionError   string            `json:"prometheusConnectionError"`
-	AlertManagerConnectionError string            `json:"alertManagerConnectionError"`
-	LogsConnectionError         string            `json:"logsConnectionError"`
-	OpencostConnectionError     string            `json:"opencostConnectionError"`
-	LogProviderConfig           map[string]any    `json:"log_provider_config,omitempty"`
-	LogProviderURL              string            `json:"logProviderUrl,omitempty"`
-	PrometheusURL               string            `json:"prometheusUrl,omitempty"`
-	PrometheusAdditionalLabels  map[string]string `json:"prometheusAdditionalLabels,omitempty"`
-	AlertManagerURL             string            `json:"alertmanagerUrl,omitempty"`
-	TracesURL                   string            `json:"tracesUrl,omitempty"`
-	AutoScalerVersion           string            `json:"autoScalerVersion,omitempty"`
-	AutoScalerEnabled           bool              `json:"autoScalerEnabled"`
-	AutoScalerNamespace         string            `json:"autoScalerNamespace,omitempty"`
-	AutoScalerType              string            `json:"autoScalerType,omitempty"`
-	AgentURL                    string            `json:"agentUrl,omitempty"`
-	AgentWSEnabled              bool              `json:"agentWSEnabled"`
-	HealthCheckDuration         float64           `json:"healthCheckDuration,omitempty"`
-	TraceProvider               string            `json:"traceProvider,omitempty"`
-	TraceProviderConfig         map[string]any    `json:"traceProviderConfig,omitempty"`
+	PrometheusConnectionError   string         `json:"prometheusConnectionError"`
+	AlertManagerConnectionError string         `json:"alertManagerConnectionError"`
+	LogsConnectionError         string         `json:"logsConnectionError"`
+	OpencostConnectionError     string         `json:"opencostConnectionError"`
+	LogProviderConfig           map[string]any `json:"log_provider_config,omitempty"`
+	LogProviderURL              string         `json:"logProviderUrl,omitempty"`
+	PrometheusURL               string         `json:"prometheusUrl,omitempty"`
+	// PrometheusBackend is where PromQL goes: "prometheus", "clickhouse" (the
+	// Prometheus query API over the node-agent TimeSeries table, which holds
+	// no cAdvisor or kube-state metrics) or "" with neither. Always sent, so
+	// the jsonb merge does not keep a stale value.
+	PrometheusBackend          string            `json:"prometheusBackend"`
+	PrometheusAdditionalLabels map[string]string `json:"prometheusAdditionalLabels,omitempty"`
+	AlertManagerURL            string            `json:"alertmanagerUrl,omitempty"`
+	TracesURL                  string            `json:"tracesUrl,omitempty"`
+	AutoScalerVersion          string            `json:"autoScalerVersion,omitempty"`
+	AutoScalerEnabled          bool              `json:"autoScalerEnabled"`
+	AutoScalerNamespace        string            `json:"autoScalerNamespace,omitempty"`
+	AutoScalerType             string            `json:"autoScalerType,omitempty"`
+	AgentURL                   string            `json:"agentUrl,omitempty"`
+	AgentWSEnabled             bool              `json:"agentWSEnabled"`
+	HealthCheckDuration        float64           `json:"healthCheckDuration,omitempty"`
+	TraceProvider              string            `json:"traceProvider,omitempty"`
+	TraceProviderConfig        map[string]any    `json:"traceProviderConfig,omitempty"`
 	// TracesConnectionError is the reason traces are disconnected, rendered by
 	// the UI's Agent Health card under the Traces pill ("Reason - ...").
 	//
@@ -124,6 +129,23 @@ type ActivityStats struct {
 	// PrometheusRules in every namespace (false for a runner.readOnly install,
 	// which can write only in its own namespace).
 	PrometheusRuleClusterWrite bool `json:"prometheusRuleClusterWrite"`
+
+	// Request signing, so the backend can see which agents verify the relay's
+	// signature. No omitempty, same jsonb-merge reason as above.
+	//
+	// RelaySignatureVerification: RELAY_SIGNING_PUBLIC_KEY is set and parsed.
+	RelaySignatureVerification bool `json:"relaySignatureVerification"`
+	// WriteActionsRequireSignature: actions that change the cluster need a
+	// valid relay signature (verification on and not switched off).
+	WriteActionsRequireSignature bool `json:"writeActionsRequireSignature"`
+
+	// IdentityMode is "split" when Kubernetes calls run as the reader / exec /
+	// writer accounts, "legacy" when they run as the runner's own account.
+	// The backend counts legacy agents before the runner's ClusterRole is
+	// removed. IdentityProblems names each identity whose last check failed
+	// (identity -> reason); empty when all pass. No omitempty (jsonb merge).
+	IdentityMode     string            `json:"identityMode"`
+	IdentityProblems map[string]string `json:"identityProblems"`
 }
 
 // ClusterStatus is the wire payload posted to /v1/k8s/telemetry.
@@ -164,9 +186,11 @@ type ClusterStats struct {
 // or running its own queries.
 type Datasources struct {
 	// URLs the agent has discovered (env or autodiscovery).
-	PrometheusURL   string
-	AlertManagerURL string
-	LokiURL         string // (informational; logs provider URL is LogsProviderURL below)
+	PrometheusURL string
+	// PrometheusBackend: see ActivityStats.PrometheusBackend.
+	PrometheusBackend string
+	AlertManagerURL   string
+	LokiURL           string // (informational; logs provider URL is LogsProviderURL below)
 
 	// Logs provider — caller picks based on env (ELASTICSEARCH_ENABLED →
 	// SIGNOZ_ENABLED → loki) and probes health.
@@ -258,6 +282,14 @@ type Datasources struct {
 	// Alert-rule write capabilities; see ActivityStats.
 	AlertRuleLocatorWrites     bool
 	PrometheusRuleClusterWrite bool
+
+	// Request signing; see ActivityStats.
+	RelaySignatureVerification   bool
+	WriteActionsRequireSignature bool
+
+	// Identities; see ActivityStats.
+	IdentityMode     string
+	IdentityProblems map[string]string
 }
 
 // Service is the periodic poster.
@@ -416,6 +448,7 @@ func (s *Service) postOnce(ctx context.Context) error {
 func (s *Service) probe(ctx context.Context, ds Datasources) ActivityStats {
 	out := ActivityStats{
 		PrometheusURL:              ds.PrometheusURL,
+		PrometheusBackend:          ds.PrometheusBackend,
 		PrometheusRetentionTime:    ds.PrometheusRetentionTime,
 		PrometheusAdditionalLabels: ds.PrometheusAdditionalLabels,
 		AlertManagerURL:            ds.AlertManagerURL,
@@ -434,6 +467,12 @@ func (s *Service) probe(ctx context.Context, ds Datasources) ActivityStats {
 		AgentURL:                   ds.AgentURL,
 		AlertRuleLocatorWrites:     ds.AlertRuleLocatorWrites,
 		PrometheusRuleClusterWrite: ds.PrometheusRuleClusterWrite,
+
+		RelaySignatureVerification:   ds.RelaySignatureVerification,
+		WriteActionsRequireSignature: ds.WriteActionsRequireSignature,
+
+		IdentityMode:     ds.IdentityMode,
+		IdentityProblems: nonNilProblems(ds.IdentityProblems),
 	}
 
 	// Prometheus: connectivity is computed by the caller via an authenticated
@@ -672,4 +711,13 @@ func healthErr(status int, body []byte) string {
 		return fmt.Sprintf("HTTP %d", status)
 	}
 	return fmt.Sprintf("HTTP %d: %s", status, msg)
+}
+
+// nonNilProblems sends {} rather than null so the backend's jsonb merge
+// clears problems that were reported earlier and are now fixed.
+func nonNilProblems(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
 }

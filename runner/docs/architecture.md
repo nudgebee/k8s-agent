@@ -89,9 +89,11 @@ Inbound action requests (relay → agent):
     "account_id": "...",
     "cluster_name": "..."
   },
-  "signature": "v0=<hex hmac>",          // OR
-  "partial_auth_a": "<base64 RSA>",      // partial-keys mode
-  "partial_auth_b": "<base64 RSA>",
+  "relay_signature": "<base64 Ed25519 over the raw body bytes>",
+  "relay_signature_v2": "<base64 Ed25519 over the v2 message, see below>",
+  "relay_signed_at": "<RFC 3339>",
+  "relay_nonce": "<uuid>",
+  "relay_key_id": "<key id>",
   "request_id": "<uuid for sync response>"
 }
 ```
@@ -112,35 +114,18 @@ Outbound responses (agent → relay):
 
 ## Authentication
 
-Three modes; the dispatcher picks the first present per-request:
+Two checks:
 
-### 1. HMAC signature
-Used for most authenticated read paths. Relay HMACs the request body (after [byte-deterministic JSON canonicalisation](#canonical-json)) with the tenant's signing key:
+- **Relay signature** — the relay signs the raw `body` bytes of every request it forwards (Ed25519, `relay_*` envelope fields). The agent verifies it with `RELAY_SIGNING_PUBLIC_KEY`; a valid signature authorizes any action.
+- **Light-action allowlist** — read actions (Prometheus query, get_resource, etc.) run without a valid signature, so reads keep working on an agent without the key or under clock skew.
 
-```
-v0=<hex(HMAC-SHA256(signing_key, "v0:" + canonical_json(body)))>
-```
+Some light actions change the cluster: `schedule_k8s_job`, `delete_k8s_job`, `create_or_replace_alert_rule`, `delete_alert_rule`, `continuous_rightsizing` (unless `recommend_only`), `pod_script_run_enricher`, `kubectl_command_executor` write commands (with `KUBECTL_ALLOW_WRITE`) and `http_proxy_request` calls other than GET/HEAD. When the agent has the relay key, these need a valid relay signature (`WRITE_ACTIONS_REQUIRE_SIGNATURE`, on by default). Without the key they run unsigned and the agent logs a warning at startup.
 
-The agent recomputes and constant-time-compares. Any drift = reject.
+Pod-shell and Grafana / API-proxy / Prometheus messages carry no `body`; the relay puts the exact request it signed in `relay_signed_payload` and the agent runs that. With the key, pod-shell `start`/`exec`, every API-proxy call (`X-NB-Request-Type: APIProxy` — its caller picks the upstream host, so a GET counts too) and Grafana / Prometheus calls other than GET/HEAD or a query POST (Prometheus query endpoints, Grafana `/api/ds/query`) need a valid signature; `read`/`close` and Grafana / Prometheus reads never do. A request path that would move the call off the configured Grafana / Prometheus host (`@host/…`, `//host/…`) is refused. The API proxy never sends the Grafana credentials or `GRAFANA_EXTRA_HEADER`, ignores `HTTP(S)_PROXY`, and refuses loopback, link-local (cloud instance metadata) and the Alibaba metadata / Azure WireServer addresses, checked on the address it dials (after DNS resolution and on each redirect).
 
-### 2. RSA partial-keys
-Used for mutating actions (Group D — drain/cordon/delete_*) and pod-exec. Two halves of the signing key are RSA-OAEP-MGF1-SHA256 encrypted (one by the relay, one by another trusted party); the agent decrypts both with its private key, XORs them, and the result must equal the signing key UUID's int form. Each half also carries `v0=sha256(canonical_json(body))` to prevent body tampering.
+`relay_signature_v2` signs `nb-relay-sig-v2\n<kind>\n<relay_signed_at>\n<relay_nonce>\n<payload>` (kind `body`, `terminal` or `http`), so a captured message cannot be replayed under a fresh timestamp and nonce. When present it is the one checked. `relay_signature` (body only) is still accepted on action requests from servers that predate v2, so there a captured request with its v2 field stripped can still be replayed until v1 is no longer accepted; pod-shell and HTTP-proxy messages are v2-only.
 
-The agent loads its private key at startup from `RSA_PRIVATE_KEY_PATH` (PEM, PKCS#1 or PKCS#8).
-
-### 3. Light-action allowlist
-Read-only actions (Prometheus query, get_resource, etc.) skip signature checks; the relay is the perimeter. The allowlist is hot-swappable via `refresh_playbook` — see [refresh_playbook](#refresh_playbook).
-
-### Canonical JSON
-
-HMAC parity with the relay (a Python service) is brittle. The relay uses `body.json(exclude_none=True, sort_keys=True, separators=(",",":"))` (and a separate variant with default separators for the signature path). [pkg/canonjson](../pkg/canonjson/canonjson.go) reproduces both byte-for-byte:
-- Sorted object keys (Unicode code-point order)
-- Drop nil entries (`exclude_none`)
-- ASCII-escape non-ASCII as `\uXXXX` (Python's `ensure_ascii=True` default; Go's encoder does NOT do this)
-- HTML chars (`<`, `>`, `&`) NOT escaped (Python doesn't; Go's encoder DOES by default — explicitly disabled here)
-- Whole-number floats keep `.0` suffix (`1.0` → `"1.0"`, not `"1"`)
-
-The package has 31 fixture tests for cross-language parity. Any drift = every authenticated request rejected, so this is critical.
+The allowlist is hot-swappable via `refresh_playbook` so new read-only actions can roll out without a customer Helm upgrade; a refreshed list cannot drop the signature requirement.
 
 ## Discovery
 

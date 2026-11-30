@@ -24,6 +24,9 @@ enablePrometheusStack: true
 prometheusStack:
   selectorLabels: {}
 automountServiceAccountToken: true
+# The pod `helm test` runs: it asks the runner's Service for /healthz.
+tests:
+  image: registry.access.redhat.com/ubi9/ubi-minimal:9.8-1794186349
 globalConfig:
   custom_annotations: {}
   # Prometheus URL the runner queries (e.g. "http://prometheus-server.prometheus.svc:80").
@@ -53,7 +56,7 @@ kubewatch:
   enabled: true
   image:
     repository: ghcr.io/nudgebee/kubewatch
-    tag: 2.14.1-nb.4
+    tag: 2.14.1-nb.5
   imagePullPolicy: IfNotPresent
   # UID the forwarder container runs as. Not set on OpenShift (detected, or
   # openshift.enabled=true): there the namespace's UID range / the SCC assigns
@@ -228,6 +231,26 @@ runner:
     enabled: false
     # workers: 8          # workers matching changes; one object is never matched by two at once
     # maxPending: 10000   # objects with changes waiting; updates to one object coalesce; beyond it changes are shed and counted
+    # Custom resources whose changes are reported as configuration changes,
+    # with a before/after diff, like a Deployment edit. Needs enabled=true.
+    # The chart grants the runner get/list/watch on exactly these.
+    #
+    # What is sent: each object's metadata (minus managedFields and the
+    # last-applied copy) and the fields in diffPaths. Nothing else is cached
+    # or sent, so leave out any field that holds credentials. Kinds that can
+    # hold credentials (Secret-store and VictoriaMetrics user kinds) are
+    # refused by the runner.
+    #
+    # These changes are not linked to any workload: a Certificate named
+    # "web" is not tied to a Deployment named "web".
+    #
+    # Each entry is resolved when the runner starts: a CRD installed later is
+    # watched from the next runner restart.
+    customResources: []
+    #  - group: cert-manager.io
+    #    resource: certificates   # plural resource name
+    #    version: ""              # optional; default: the API server's preferred version
+    #    diffPaths: [spec]        # optional; top-level fields to diff and send; default [spec]
   tolerations: []
   annotations: {}
   nodeSelector: ~
@@ -264,6 +287,55 @@ runner:
   # not here. Set to false for a strictly read-only deployment where every
   # mutate action — light-action or not — is unregistered at startup.
   mutateEnabled: true
+  # When runner.nudgebee.relay_signing_public_key is set, actions that change
+  # the cluster without being full mutations — scan Jobs (schedule/delete),
+  # alert-rule create/delete, continuous rightsizing that patches, script pods
+  # (pod_script_run_enricher), kubectl write commands (with
+  # enableWritePermissions), non-GET HTTP proxy calls, pod-shell start/exec,
+  # Grafana / Prometheus writes (anything but GET/HEAD and query POSTs) and
+  # every API-proxy call (its caller picks the upstream host, so a GET counts
+  # too) — need a valid relay signature, like every other mutation. Read
+  # actions never do. The pod-shell and Grafana checks need a server whose
+  # relay signs those messages: upgrade the server before the agent. Has no effect
+  # without the key (the agent cannot verify a signature). Set to false only as
+  # an escape hatch when this cluster's writes fail signature checks (clock
+  # skew over 5 minutes, a stale key after a relay key rotation).
+  writeActionsRequireSignature: true
+  # Refuse unsigned pod_script_run_enricher requests even when
+  # runner.nudgebee.relay_signing_public_key is NOT set — then every request is
+  # refused, since none can be verified. With the key set,
+  # writeActionsRequireSignature already covers this action.
+  podScriptRunRequireSignature: false
+  # Identities for the pods the runner starts (script pods and scan Jobs).
+  # They never run as the runner's own service account: by default they run as
+  # read-only accounts (<release>-script for scripts, <release>-scanner for
+  # scans): they can read the cluster (get/list/watch, no Secrets) but not
+  # change it or exec into pods.
+  # Runner identities: the runner makes each Kubernetes call as an account
+  # matching what the call does — <release>-runner-reader for reads,
+  # <release>-runner-exec for exec into pods, <release>-runner-writer for
+  # changes — with short-lived tokens it mints for them. The API server then
+  # refuses a change the agent mistook for a read, and the cluster audit log
+  # names the identity. false = every call as the runner's own account
+  # (previous behaviour).
+  splitIdentities: true
+  exec:
+    # Create <release>-runner-exec: pod_bash_enricher and the terminal. Off
+    # under readOnly.
+    enabled: true
+  changes:
+    # Create <release>-runner-writer: remediation actions, rightsizing apply,
+    # kubectl writes, profiling. Off under readOnly. Planned to default to
+    # false in a later major release.
+    enabled: true
+  scriptPods:
+    # Create <release>-script-write, bound to the runner's own ClusterRole, and let
+    # a script request ask for it (cluster_access: write). Such a request also
+    # needs a valid relay signature, so it is refused without
+    # runner.nudgebee.relay_signing_public_key. A script running as the writer
+    # can do whatever the runner can, including listing Secrets when
+    # helmReleaseDiscovery is on. Incompatible with runner.readOnly.
+    allowWrite: false
   # Let image scans pull private workload images by copying the scanned pod's
   # imagePullSecrets into the scanner namespace for the duration of the scan
   # Job. An image scan runs the target image as its own container, and the
@@ -287,12 +359,56 @@ runner:
   # cluster. Off by default: the upgrade check then reports Helm release
   # compatibility as unknown. Also applies under runner.readOnly.
   helmReleaseDiscovery: false
-  # Read access for the UI's CRDs tab: the CRD list, the built-in `view`
-  # ClusterRole (no Secrets by default), and named VictoriaMetrics / prometheus-operator
-  # kinds. Read-only; also applies under runner.readOnly. Off by default: the
-  # CRDs tab then shows "not allowed" until this is enabled. See
-  # templates/runner-custom-resource-read.yaml for what is left out and why.
-  customResourceRead: false
+  # Read access for the UI's CRDs tab. Read-only (get/list/watch); also
+  # applies under runner.readOnly. Off by default: the CRDs tab then shows
+  # "not allowed" until enabled. See templates/runner-custom-resource-read.yaml
+  # for what is left out and why.
+  customResourceRead:
+    enabled: false
+    # Bind the built-in `view` ClusterRole (no Secrets by default): built-in
+    # kinds plus every CRD whose operator aggregates to `view`.
+    viewRole: true
+    # API group -> resources to read. A map so an install can add a group
+    # without repeating these (Helm merges maps), e.g.
+    #   --set-json 'runner.customResourceRead.groups={"traefik.io":["ingressroutes"]}'
+    # and drop one with `<group>: null`. The core group, "*" and "secrets"
+    # fail the render.
+    groups:
+      # vmusers and vmalertmanagers are left out: they can carry credentials inline.
+      operator.victoriametrics.com:
+        - vlagents
+        - vlclusters
+        - vlogs
+        - vlsingles
+        - vmagents
+        - vmalertmanagerconfigs
+        - vmalerts
+        - vmanomalies
+        - vmanomalyconfigs
+        - vmauths
+        - vmclusters
+        - vmdistributed
+        - vmnodescrapes
+        - vmpodscrapes
+        - vmprobes
+        - vmrules
+        - vmscrapeconfigs
+        - vmservicescrapes
+        - vmsingles
+        - vmstaticscrapes
+        - vtclusters
+        - vtsingles
+      monitoring.coreos.com:
+        - alertmanagerconfigs
+        - alertmanagers
+        - podmonitors
+        - probes
+        - prometheusagents
+        - prometheuses
+        - prometheusrules
+        - scrapeconfigs
+        - servicemonitors
+        - thanosrulers
   customClusterRoleRules: []
   imagePullSecrets: []
   # Extra volumes on the runner pod. The common use is trusting a private CA
@@ -313,8 +429,8 @@ runner:
   #   shadow      serves the PromQL map; every 15 min per window also builds the
   #               ClickHouse map and logs how the two differ.
   #   clickhouse  edges and container health from ClickHouse, pods/services
-  #               still from Prometheus; falls back to Prometheus whenever
-  #               ClickHouse does not cover the requested window.
+  #               as set by serviceMapInventory; falls back to Prometheus
+  #               whenever ClickHouse does not cover the requested window.
   # shadow and clickhouse need the OTel collector to scrape node-agent /metrics
   # into ClickHouse with cumulative_to_delta applied, and a ClickHouse that
   # holds this cluster's metrics only (the bundled one does). They create
@@ -323,6 +439,22 @@ runner:
   # rights. A window from before the tables existed falls back to Prometheus.
   # The prometheus default creates nothing.
   serviceMapSource: prometheus
+  # Where service_map gets pods, readiness, replicas, labels and services:
+  #   kubernetes  the runner's own Kubernetes cache (default); needs no
+  #               kube-state-metrics. Needs discovery (on by default) or
+  #               k8sWatch.enabled. A window ending more than 10 min ago still
+  #               uses the kube_* queries when a Prometheus is configured, as
+  #               the cache holds the cluster as it is now.
+  #   prometheus  the kube_* queries; needs kube-state-metrics.
+  serviceMapInventory: kubernetes
+  # With no Prometheus configured or discovered, the runner sends its PromQL
+  # (service map, rightsizing, prometheus_* actions) to ClickHouse's Prometheus
+  # query API at /prometheus/api/v1 as soon as a probe finds node-agent data
+  # there; a Prometheus discovered later takes over. ClickHouse holds that data
+  # with clickhouse.timeseries.enabled (off by default), which sets up the
+  # API, the TimeSeries table and the collector pipeline that fills it. On
+  # ClickHouse the queries and the probe select the TIMESERIES_CLUSTER label
+  # when that is set, and no cluster otherwise; never CLUSTER_NAME.
   prometheus:
     # Managed-provider auth for Prometheus-compatible backends. Leave empty
     # for in-cluster Prometheus / plain-header auth (use globalConfig.
@@ -493,7 +625,7 @@ nodeAgent:
   image:
     repository: ghcr.io/nudgebee/node-agent
     pullPolicy: IfNotPresent
-    tag: 0.1.15
+    tag: 0.1.16
   resources:
     requests:
       cpu: "100m"
@@ -511,7 +643,6 @@ nodeAgent:
   env:
     - name: SENSITIVE_HEADERS
       value: "Authorization,Proxy-Authorization,Cookie,Set-Cookie,X-Auth-Token,X-CSRF-Token,X-Session-ID,X-JWT-Token,X-Api-Key,X-Api-Token,X-Access-Token,X-Secret-Token,X-Refresh-Token,X-User-Token,X-Firebase-Auth,X-Google-Auth,X-Authorization,X-Wsse,X-WebService-Token,Authentication,Proxy-Authentication,X-Authentication-Token,X-Device-ID,X-Device-Token,X-Device-Key"
-rsa: ~
 # custom parameters for OpenShift clusters
 openshift:
   enabled: false
@@ -525,13 +656,18 @@ opentelemetry-collector:
   enabled: true
   image:
     repository: ghcr.io/nudgebee/opentelemetry-collector-contrib
-    tag: 0.164.0
+    tag: 0.164.0-nb2
   # Inherit name overrides from parent chart
   nameOverride: ""
   fullnameOverride: ""
+  # The memory_limiter starts refusing data at a share of the limit (about 55%
+  # of it), so a low limit drops data before the pod is anywhere near OOM. 1Gi
+  # was too small with clickhouse.timeseries.enabled: on a 28-node cluster the
+  # collector held about 800MiB and refused about a quarter of the scraped
+  # node-agent metrics. The request stays at 512Mi, so scheduling is unchanged.
   resources:
     limits:
-      memory: 1024Mi
+      memory: 2Gi
     requests:
       cpu: 250m
       memory: 512Mi
@@ -540,8 +676,81 @@ opentelemetry-collector:
     - name: CLICKHOUSE_PASSWORD
       valueFrom:
         secretKeyRef:
-          name: "nudgebee-agent-clickhouse" # Default name, can be overridden
+          # The bundled ClickHouse's Secret, named after the release. With
+          # clickhouse.fullnameOverride, nameOverride or auth.existingSecret
+          # (or existingSecretKey), set the name and key here to match, and
+          # after a rename also config.exporters.clickhouse.endpoint below.
+          # The chart fails to render until you do.
+          name: '{{ include "nudgebee-agent.clickhouse.defaultName" . }}'
           key: admin-password
+  # Holds the collector back until ClickHouse accepts connections. The
+  # clickhouse exporters create their tables when the collector starts, and the
+  # collector exits when that fails, so a collector that starts before
+  # ClickHouse (every install, and an upgrade that restarts both) crash-looped
+  # until ClickHouse was up. It waits for the host and port of
+  # config.exporters.clickhouse.endpoint (the subchart fills in the {{ }}),
+  # without a time limit, and does not wait when that exporter is gone. The
+  # image is Red Hat's ubi-micro. Pin it by tag: Red Hat's chart check does not
+  # recognise the digest of a multi-arch image. Helm replaces lists: an override
+  # of initContainers drops this one unless it repeats it.
+  initContainers:
+    - name: wait-for-clickhouse
+      image: registry.access.redhat.com/ubi9/ubi-micro:9.9-1794478307
+      imagePullPolicy: IfNotPresent
+      env:
+        - name: CLICKHOUSE_ENDPOINT
+          value: '{{ with .Values.config.exporters.clickhouse }}{{ include "nudgebee-agent.collectorValue" (list $ .endpoint) }}{{ end }}'
+      command:
+        - /bin/bash
+        - -c
+        - |
+          ep="${CLICKHOUSE_ENDPOINT}"
+          if [ -z "$ep" ]; then echo "no clickhouse exporter endpoint; not waiting"; exit 0; fi
+          scheme=tcp
+          case "$ep" in *://*) scheme="${ep%%://*}"; ep="${ep#*://}" ;; esac
+          ep="${ep%%[/?]*}"; ep="${ep##*@}"; ep="${ep%%,*}"
+          case "$scheme" in http) port=8123 ;; https) port=8443 ;; *) port=9000 ;; esac
+          # An IPv6 address is in brackets ([::1]:9000); bash's /dev/tcp takes
+          # it without them.
+          host="$ep"
+          case "$ep" in
+            \[*\]*) host="${ep#\[}"; host="${host%%\]*}"
+                    case "$ep" in *\]:*) port="${ep##*\]:}" ;; esac ;;
+            *:*) host="${ep%:*}"; port="${ep##*:}" ;;
+          esac
+          i=0
+          until timeout 3 bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; do
+            if [ $((i % 15)) -eq 0 ]; then echo "waiting for ClickHouse at ${host}:${port}"; fi
+            i=$((i + 1)); sleep 2
+          done
+          echo "ClickHouse at ${host}:${port} accepts connections"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 32Mi
+  # A second config file, rendered by templates/collector-timeseries.yaml: the
+  # node-agent pipeline into ClickHouse's TimeSeries table when
+  # clickhouse.timeseries.enabled, otherwise nothing. Helm replaces lists, so
+  # an override of any of these three lists has to keep its entry: dropping
+  # the mount but keeping the --config argument stops the collector from
+  # starting (config file not found), even with clickhouse.timeseries off.
+  extraVolumes:
+    - name: nudgebee-timeseries
+      configMap:
+        name: '{{ .Release.Name }}-collector-timeseries'
+  extraVolumeMounts:
+    - name: nudgebee-timeseries
+      mountPath: /conf/nudgebee
+  command:
+    extraArgs:
+      - --config=/conf/nudgebee/timeseries.yaml
   ports:
     jaeger-compact:
       enabled: false
@@ -601,7 +810,7 @@ opentelemetry-collector:
         # exporter's own otel_traces_trace_id_ts_mv also drops only that
         # view's rows instead of failing the trace insert. Failed view runs
         # stay visible in system.query_views_log.
-        endpoint: "tcp://nudgebee-agent-clickhouse:9000?dial_timeout=10s&compress=lz4&materialized_views_ignore_errors=1" # Default endpoint, can be overridden
+        endpoint: 'tcp://{{ include "nudgebee-agent.clickhouse.defaultName" . }}:9000?dial_timeout=10s&compress=lz4&materialized_views_ignore_errors=1' # Default endpoint, can be overridden
         database: default
         ttl: 168h
         username: default
@@ -617,7 +826,7 @@ opentelemetry-collector:
       # Container logs (logs.collection=node-agent) get their own exporter, with
       # the connection settings of `clickhouse` above (the collector chart fills
       # in the {{ }} references, so an override of `clickhouse` applies here
-      # too; nudgebee-agent.collectorQuoted keeps a ' in a value from breaking
+      # too; nudgebee-agent.collectorValue keeps a ' in a value from breaking
       # the rendered config), so that a ClickHouse outage or a full disk holds
       # them back instead of dropping them:
       # - it retries without a time limit (max_elapsed_time: 0);
@@ -633,13 +842,13 @@ opentelemetry-collector:
       # the collector itself restarts or is OOM-killed while ClickHouse is down
       # (the queue is in memory). Traces and metrics keep `clickhouse` above.
       clickhouse/logs:
-        endpoint: '{{ include "nudgebee-agent.collectorQuoted" .Values.config.exporters.clickhouse.endpoint }}'
-        database: '{{ include "nudgebee-agent.collectorQuoted" .Values.config.exporters.clickhouse.database }}'
-        ttl: '{{ include "nudgebee-agent.collectorQuoted" .Values.config.exporters.clickhouse.ttl }}'
-        username: '{{ include "nudgebee-agent.collectorQuoted" .Values.config.exporters.clickhouse.username }}'
-        password: '{{ include "nudgebee-agent.collectorQuoted" .Values.config.exporters.clickhouse.password }}'
-        logs_table_name: '{{ include "nudgebee-agent.collectorQuoted" .Values.config.exporters.clickhouse.logs_table_name }}'
-        timeout: '{{ include "nudgebee-agent.collectorQuoted" .Values.config.exporters.clickhouse.timeout }}'
+        endpoint: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.endpoint) }}'
+        database: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.database) }}'
+        ttl: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.ttl) }}'
+        username: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.username) }}'
+        password: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.password) }}'
+        logs_table_name: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.logs_table_name) }}'
+        timeout: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.timeout) }}'
         sending_queue:
           enabled: true
           sizer: items
@@ -676,14 +885,16 @@ opentelemetry-collector:
           receivers: [otlp]
 clickhouse:
   enabled: true
-  # The official clickhouse/clickhouse-server image, mirrored with OS patches
-  # (nudgebee/nudgebee: deploy/kubernetes/nudgebee-mirrors/clickhouse-official).
-  # Same ClickHouse version as the Bitnami-based image (24.12.4-debian-12-r0-nb-3)
-  # earlier charts ran, so an existing data volume is read as it is.
+  # The official ClickHouse binaries on Red Hat UBI 9
+  # (nudgebee/nudgebee: deploy/kubernetes/nudgebee-mirrors/clickhouse-ubi).
+  # 26.10 reads a data volume that 24.12 (earlier charts) wrote, but 24.12
+  # cannot read one that 26.10 has written. Snapshot the volume before
+  # upgrading, and roll back by restoring the snapshot, not by setting an
+  # older tag.
   image:
     registry: ghcr.io
     repository: nudgebee/clickhouse
-    tag: 24.12.4-nb-1
+    tag: 26.10.4-ubi9-nb-2
     # Secrets for pulling the image from a private registry, as secret names
     # or {name: ...} entries. Used by the ClickHouse pod and the schema job.
     pullSecrets: []
@@ -713,8 +924,13 @@ clickhouse:
     enabled: true
   containerSecurityContext:
     enabled: true
-  # Most system logs are off to save disk. query_views_log stays: the runner's
-  # ClickHouse service map reads failed summary-view runs from it, and serves
+  # Most system logs are off to save disk, processors_profile_log,
+  # query_metric_log and background_schedule_pool_log included, which the
+  # bundled ClickHouse turns on by default. Before each upgrade the schema job
+  # drops the tables of the logs removed here, and the <log>_<N> tables
+  # ClickHouse leaves behind when a version changes a log's columns, which it
+  # never writes or expires. query_views_log stays: the runner's ClickHouse
+  # service map reads failed summary-view runs from it, and serves
   # only windows it still covers (without it every map read falls back to
   # Prometheus). It keeps 8 days, longer than the summary tables' 7, in daily
   # partitions dropped whole once expired.
@@ -726,7 +942,7 @@ clickhouse:
   # Refused trace and metric inserts are retried by the collector for
   # retry_on_failure's max_elapsed_time, then dropped; container logs are held
   # back until inserts resume (the clickhouse/logs exporter).
-  extraOverrides: "<clickhouse>\n  <merge_tree>\n    <min_free_disk_ratio_to_perform_insert>0.05</min_free_disk_ratio_to_perform_insert>\n  </merge_tree>\n  <asynchronous_metric_log remove=\"1\"/>\n  <metric_log remove=\"1\"/>\n  <query_log remove=\"1\" />\n  <query_thread_log remove=\"1\" />  \n  <query_views_log>\n    <database>system</database>\n    <table>query_views_log</table>\n    <partition_by>toYYYYMMDD(event_date)</partition_by>\n    <ttl>event_time + INTERVAL 8 DAY DELETE</ttl>\n    <settings>ttl_only_drop_parts = 1</settings>\n    <flush_interval_milliseconds>7500</flush_interval_milliseconds>\n  </query_views_log>\n  <part_log remove=\"1\"/>\n  <text_log remove=\"1\" />\n  <trace_log remove=\"1\"/>\n  <opentelemetry_span_log remove=\"1\"/>\n</clickhouse>\n"
+  extraOverrides: "<clickhouse>\n  <merge_tree>\n    <min_free_disk_ratio_to_perform_insert>0.05</min_free_disk_ratio_to_perform_insert>\n  </merge_tree>\n  <asynchronous_metric_log remove=\"1\"/>\n  <metric_log remove=\"1\"/>\n  <query_log remove=\"1\" />\n  <query_thread_log remove=\"1\" />  \n  <query_views_log>\n    <database>system</database>\n    <table>query_views_log</table>\n    <partition_by>toYYYYMMDD(event_date)</partition_by>\n    <ttl>event_time + INTERVAL 8 DAY DELETE</ttl>\n    <settings>ttl_only_drop_parts = 1</settings>\n    <flush_interval_milliseconds>7500</flush_interval_milliseconds>\n  </query_views_log>\n  <part_log remove=\"1\"/>\n  <text_log remove=\"1\" />\n  <trace_log remove=\"1\"/>\n  <opentelemetry_span_log remove=\"1\"/>\n  <processors_profile_log remove=\"1\"/>\n  <query_metric_log remove=\"1\"/>\n  <background_schedule_pool_log remove=\"1\"/>\n</clickhouse>\n"
   # A read-only user for the runner's query_data action, which runs SQL the
   # NudgeBee backend sends (log and trace reads, LLM-written log queries
   # included). It can read and set query settings (readonly=2) but not write
@@ -765,6 +981,37 @@ clickhouse:
     # A sort or GROUP BY past this many bytes spills to disk rather than
     # reaching maxMemoryUsage.
     maxBytesBeforeSpill: 500000000
+  # Node-agent metrics in a ClickHouse TimeSeries table (default.node_agent_ts),
+  # for PromQL from ClickHouse when there is no Prometheus. Off by default:
+  # ClickHouse's TimeSeries tables and Prometheus API are still experimental,
+  # and the table takes disk. When on:
+  # - ClickHouse serves Prometheus remote write and PromQL queries under
+  #   /prometheus/api/v1 on its HTTP port;
+  # - a Job after each install and upgrade creates the table (7-day TTL);
+  # - the collector scrapes this release's node agents and remote-writes the
+  #   metrics the service map reads (templates/collector-timeseries.yaml). It
+  #   does this through a second config file, added by the collector's
+  #   extraVolumes, extraVolumeMounts and command.extraArgs: keep those
+  #   entries when overriding the lists. Turning this on or off on a running
+  #   install reaches the collector when its pod restarts.
+  # The pipeline scrapes every node agent, so the collector needs more memory:
+  # the 2Gi default of opentelemetry-collector.resources.limits.memory covers
+  # about 30 nodes (a 24-node cluster runs at about 1.3GiB); raise it on larger
+  # clusters and watch the collector's memory.
+  # Where this was set up by hand, remove in the same change that turns it on:
+  # <prometheus><handlers> and <http_handlers> from clickhouse.extraOverrides
+  # (the render fails while <http_handlers> is there), and the collector's own
+  # metrics/node_agent_ts pipeline with its exporter and extension.
+  timeseries:
+    enabled: false
+    # The cluster label on the written metrics, which the runner's queries
+    # select (TIMESERIES_CLUSTER). Empty: the kube-system namespace's UID,
+    # read at install. Under helm template (ArgoCD) that lookup finds nothing:
+    # set this there, or the data has no cluster label (fine while only this
+    # cluster writes to the ClickHouse, as with the bundled one). Changing it
+    # later: the runner selects only the new label, so data written before
+    # the change (up to 7 days) drops out of queries until it expires.
+    clusterName: ""
   # More volumes and mounts for the ClickHouse container. Both go through tpl.
   # The reader user is no longer mounted from here: an entry named
   # nudgebee-reader-users (from values written for earlier charts) is skipped.
