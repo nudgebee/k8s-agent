@@ -145,10 +145,10 @@ before anything is applied, so it puts no data at risk.
 Before you upgrade:
 
 - **Mirrored images.** The ClickHouse StatefulSet and the pre-upgrade schema
-  job both use `ghcr.io/nudgebee/clickhouse:26.10.4-ubi9-nb-1`. If you pull from
+  job both use `ghcr.io/nudgebee/clickhouse:26.10.4-ubi9-nb-2`. If you pull from
   a private mirror, mirror that image first and point `clickhouse.image` at it,
   or the upgrade stops at the pre-upgrade hook. Mirror the collector image,
-  `ghcr.io/nudgebee/opentelemetry-collector-contrib:0.164.0-nb1`, as well and
+  `ghcr.io/nudgebee/opentelemetry-collector-contrib:0.164.0-nb2`, as well and
   point `opentelemetry-collector.image` at it. The chart recognises a Bitnami
   image only by `bitnami` in the repository or `-debian-` in the tag, so a
   mirrored Bitnami image under another name is not caught when rendering.
