@@ -2,7 +2,8 @@
 The collector's second config file (see opentelemetry-collector.extraVolumes
 in values.yaml), merged into its main config: with clickhouse.timeseries.enabled
 a pipeline that scrapes this release's node agents and remote-writes the
-metrics the service map reads into ClickHouse's TimeSeries table
+metrics the service map reads, and container and node CPU and memory under
+the kubelet's names, into ClickHouse's TimeSeries table
 (clickhouse-configmap.yaml serves the endpoint, clickhouse-timeseries-job.yaml
 creates the table). Otherwise the file is empty and the collector runs as
 before. The ConfigMap exists whenever the collector does, as its pod mounts it.
@@ -50,21 +51,83 @@ data:
                 - source_labels: [__meta_kubernetes_pod_phase]
                   regex: Pending|Succeeded|Failed|Completed
                   action: drop
-              # The DNS latency histogram's buckets: one series per bucket for
-              # every container and queried domain, most of the table, and
-              # nothing reads them (the service map's DNS latency uses _sum and
-              # _count). The histogram keeps _sum, _count and its +Inf bucket.
+                # The node the agent runs on. Only the resource metrics below
+                # keep it, as `node`; it is dropped from everything else.
+                - source_labels: [__meta_kubernetes_pod_node_name]
+                  target_label: nb_node
               metric_relabel_configs:
+                # The DNS latency histogram's buckets: one series per bucket for
+                # every container and queried domain, most of the table, and
+                # nothing reads them (the service map's DNS latency uses _sum and
+                # _count). The histogram keeps _sum, _count and its +Inf bucket.
                 - source_labels: [__name__]
                   regex: container_dns_requests_duration_seconds_total_bucket
                   action: drop
+                # Container CPU and memory under the kubelet's (cAdvisor's)
+                # names and labels, so the rightsizing, anomaly and chart
+                # queries read them unchanged. Only Kubernetes containers are
+                # renamed; the rest keep the node agent's names and are
+                # filtered out below. RSS is not renamed to working set: it
+                # reads up to 30% low (the node agent's own working set is
+                # container_resources_memory_working_set_bytes). Throttling
+                # keeps its node-agent name, which the service map reads.
+                - source_labels: [__name__, container_id]
+                  regex: container_resources_cpu_usage_seconds_total;/k8s(-cronjob)?/.+
+                  target_label: __name__
+                  replacement: container_cpu_usage_seconds_total
+                - source_labels: [__name__, container_id]
+                  regex: container_resources_memory_working_set_bytes;/k8s(-cronjob)?/.+
+                  target_label: __name__
+                  replacement: container_memory_working_set_bytes
+                # The kubelet's pause container is container="POD"; the node
+                # agent's is "sandbox". Queries already skip POD, not sandbox.
+                - source_labels: [__name__, container_id]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes);/k8s(-cronjob)?/.*/sandbox
+                  action: drop
+                # container_id is /k8s/<namespace>/<pod>/<container>.
+                - source_labels: [__name__, container_id]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes);/k8s/([^/]+)/([^/]+)/(.+)
+                  target_label: namespace
+                  replacement: $$2
+                - source_labels: [__name__, container_id]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes);/k8s/([^/]+)/([^/]+)/(.+)
+                  target_label: pod
+                  replacement: $$3
+                - source_labels: [__name__, container_id]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes);/k8s/([^/]+)/([^/]+)/(.+)
+                  target_label: container
+                  replacement: $$4
+                # A CronJob's pod started inside its schedule window is
+                # /k8s-cronjob/<namespace>/<cronjob>/<container>: the node agent
+                # keeps no pod name, so these get a `cronjob` label and no `pod`.
+                # Namespace and node totals count them; per-pod queries can't.
+                - source_labels: [__name__, container_id]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes);/k8s-cronjob/([^/]+)/([^/]+)/(.+)
+                  target_label: namespace
+                  replacement: $$2
+                - source_labels: [__name__, container_id]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes);/k8s-cronjob/([^/]+)/([^/]+)/(.+)
+                  target_label: cronjob
+                  replacement: $$3
+                - source_labels: [__name__, container_id]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes);/k8s-cronjob/([^/]+)/([^/]+)/(.+)
+                  target_label: container
+                  replacement: $$4
+                - source_labels: [__name__, nb_node]
+                  regex: (container_cpu_usage_seconds_total|container_memory_working_set_bytes|node_resources_.+);(.+)
+                  target_label: node
+                  replacement: $$2
+                - regex: nb_node
+                  action: labeldrop
     processors:
-      # Only the metrics the service map reads (runner/pkg/servicemap/queries.go).
+      # Only the metrics the service map reads (runner/pkg/servicemap/queries.go),
+      # plus container and node CPU and memory (renamed above) for rightsizing,
+      # anomalies and charts.
       filter/node_agent_ts:
         error_mode: ignore
         metrics:
           metric:
-            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)")
+            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$")
     exporters:
       # Writes as the clickhouse exporter's user: the read-only user can't insert.
       prometheus_remote_write/clickhouse_ts:
