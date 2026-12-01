@@ -321,6 +321,11 @@ type Config struct {
 	// query_data and the logs table check use it; schema changes keep
 	// ClickHouseUser. Empty: everything uses ClickHouseUser.
 	ClickHouseReaderUser string
+	// ClickHouseReaderMaxConcurrentQueries is the reader user's
+	// max_concurrent_queries_for_user. The runner runs that many of the
+	// reader's queries at once and queues the rest, so ClickHouse doesn't
+	// refuse them. 0: no limit.
+	ClickHouseReaderMaxConcurrentQueries int
 }
 
 // FromEnv reads config from env vars and returns it. Missing required fields
@@ -466,6 +471,7 @@ func FromEnv() (*Config, error) {
 		ClickHouseReaderUser:       os.Getenv("CLICKHOUSE_READER_USER"),
 	}
 	c.ClickHouseLogsDatabase = cmp(os.Getenv("CLICKHOUSE_LOGS_DATABASE"), c.ClickHouseDB)
+	c.ClickHouseReaderMaxConcurrentQueries = envInt("CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES", 0)
 	c.K8sWatchCustomResources, c.K8sWatchCustomResourcesErr = ParseK8sWatchCustomResources(os.Getenv("K8S_WATCH_CUSTOM_RESOURCES"))
 	// Azure token endpoint defaults to the tenant-scoped login URL, mirroring
 	// the legacy f-string default (utils.py).

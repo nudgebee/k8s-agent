@@ -547,18 +547,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// query_data runs SQL the backend sends, LLM-written log queries included, so
 	// it goes through the read-only user with query limits when the chart
 	// provides one. Schema changes, the trace enricher and the service map keep
-	// the admin client.
+	// the admin client. The reader's queries past its concurrency cap wait here
+	// for a free slot rather than being refused by ClickHouse.
 	queryCh := ch
 	if ch != nil && cfg.ClickHouseReaderUser != "" {
 		queryCh = chclient.New(chclient.Config{
-			Host:       cfg.ClickHouseHost,
-			Port:       cfg.ClickHousePort,
-			User:       cfg.ClickHouseReaderUser,
-			Password:   cfg.ClickHousePassword,
-			Database:   cfg.ClickHouseDB,
-			SSLEnabled: cfg.ClickHouseSSL,
+			Host:          cfg.ClickHouseHost,
+			Port:          cfg.ClickHousePort,
+			User:          cfg.ClickHouseReaderUser,
+			Password:      cfg.ClickHousePassword,
+			Database:      cfg.ClickHouseDB,
+			SSLEnabled:    cfg.ClickHouseSSL,
+			MaxConcurrent: cfg.ClickHouseReaderMaxConcurrentQueries,
 		})
-		logger.Info("query_data uses the read-only ClickHouse user", "user", cfg.ClickHouseReaderUser)
+		logger.Info("query_data uses the read-only ClickHouse user", "user", cfg.ClickHouseReaderUser,
+			"max_concurrent_queries", cfg.ClickHouseReaderMaxConcurrentQueries)
 	}
 	handlers["query_data"] = enrichers.QueryData(queryCh)
 	lightActions["query_data"] = struct{}{}

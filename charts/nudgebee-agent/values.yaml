@@ -974,12 +974,17 @@ clickhouse:
     maxMemoryUsage: 700000000
     # Bytes for all of this user's queries running at once.
     maxMemoryUsageForUser: 1000000000
-    # Queries this user runs at once; ClickHouse refuses the next one
-    # (TOO_MANY_SIMULTANEOUS_QUERIES) instead of queueing it. A starting point,
-    # not a measured peak: raise it if that error shows up under normal use.
+    # Queries this user runs at once. The runner runs this many and queues the
+    # rest until their action times out, so a burst of log queries gets slower
+    # rather than refused; ClickHouse refuses any past it
+    # (TOO_MANY_SIMULTANEOUS_QUERIES). The runner reads it at start.
     maxConcurrentQueries: 8
-    # A sort or GROUP BY past this many bytes spills to disk rather than
-    # reaching maxMemoryUsage.
+    # A sort or GROUP BY past this many bytes spills to disk. Must be below
+    # maxMemoryUsage (the chart refuses it). Spilling bounds the sort and the
+    # aggregation, not the merge of a GROUP BY's spilled parts: a GROUP BY with
+    # large per-key state (groupArray or uniqExact over tens of millions of
+    # keys) can still fail at maxMemoryUsage, and lowering this doesn't help,
+    # since more, smaller parts take as much memory to merge.
     maxBytesBeforeSpill: 500000000
   # Node-agent metrics in a ClickHouse TimeSeries table (default.node_agent_ts),
   # for PromQL from ClickHouse when there is no Prometheus. Off by default:

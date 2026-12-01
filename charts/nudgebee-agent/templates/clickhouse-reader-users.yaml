@@ -18,6 +18,9 @@ Changed limits apply after the ClickHouse pod restarts.
 {{- if and $r.maxMemoryUsageForUser (gt (int64 $r.maxMemoryUsage) (int64 $r.maxMemoryUsageForUser)) }}
 {{- fail (printf "clickhouse.reader.maxMemoryUsage (%d) must not exceed clickhouse.reader.maxMemoryUsageForUser (%d)" (int64 $r.maxMemoryUsage) (int64 $r.maxMemoryUsageForUser)) }}
 {{- end }}
+{{- if ge (int64 $r.maxBytesBeforeSpill) (int64 $r.maxMemoryUsage) }}
+{{- fail (printf "clickhouse.reader.maxBytesBeforeSpill (%d) must be below clickhouse.reader.maxMemoryUsage (%d), or a sort or GROUP BY fails at the cap before it spills" (int64 $r.maxBytesBeforeSpill) (int64 $r.maxMemoryUsage)) }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -44,6 +47,9 @@ data:
           {{- end }}
           <max_bytes_before_external_sort>{{ int64 $r.maxBytesBeforeSpill }}</max_bytes_before_external_sort>
           <max_bytes_before_external_group_by>{{ int64 $r.maxBytesBeforeSpill }}</max_bytes_before_external_group_by>
+          <!-- Stop a query whose caller has gone (the runner timed out), so it
+               doesn't keep holding one of the user's concurrent query slots. -->
+          <cancel_http_readonly_queries_on_client_close>1</cancel_http_readonly_queries_on_client_close>
           <constraints>
             <max_execution_time><min>1</min><max>{{ int64 $r.maxExecutionTimeCeiling }}</max></max_execution_time>
             <max_rows_to_read><min>1</min><max>{{ int64 $r.maxRowsToRead }}</max></max_rows_to_read>
