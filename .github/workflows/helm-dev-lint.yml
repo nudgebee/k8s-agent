@@ -402,6 +402,54 @@ jobs:
           assert exp["headers"]["X-ClickHouse-User"] == "default", exp
           p = ts["service"]["pipelines"]["metrics/node_agent_ts"]
           assert p["processors"][0] == "memory_limiter", p
+          # The DNS latency buckets are dropped at scrape (nothing reads them,
+          # and they were most of the table); _sum and _count stay.
+          relabel = ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"][0]["metric_relabel_configs"]
+          assert {"source_labels": ["__name__"], "regex": "container_dns_requests_duration_seconds_total_bucket", "action": "drop"} in relabel, relabel
+          # Run the rules on sample series, with Prometheus relabel semantics
+          # (anchored regex, ";" separator, empty value deletes the label).
+          # The collector unescapes $$ to $ before Prometheus reads the rules.
+          import re
+          def apply(labels):
+              labels = dict(labels)
+              for r in relabel:
+                  rx = re.compile("(?:" + r.get("regex", "(.*)") + ")$")
+                  action = r.get("action", "replace")
+                  if action == "labeldrop":
+                      labels = {k: v for k, v in labels.items() if not rx.match(k)}
+                      continue
+                  m = rx.match(";".join(labels.get(s, "") for s in r.get("source_labels", [])))
+                  if action == "drop":
+                      if m:
+                          return None
+                      continue
+                  if m:
+                      v = re.sub(r"\$(\d)", r"\\\1", r.get("replacement", "$1").replace("$$", "$"))
+                      labels[r["target_label"]] = m.expand(v)
+                      if not labels[r["target_label"]]:
+                          del labels[r["target_label"]]
+              return labels
+          keep = re.findall(r"IsMatch\(name, \"([^\"]+)\"\)", ts["processors"]["filter/node_agent_ts"]["metrics"]["metric"][0])
+          assert len(keep) == 2, keep
+          def kept(name):
+              return any(re.search(p, name) for p in keep)
+          got = apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/app", "nb_node": "node-a"})
+          assert got == {"__name__": "container_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/app", "namespace": "ns1", "pod": "pod-1", "container": "app", "node": "node-a"}, got
+          got = apply({"__name__": "container_resources_memory_working_set_bytes", "container_id": "/k8s-cronjob/ns1/nightly/job", "nb_node": "node-a"})
+          assert got == {"__name__": "container_memory_working_set_bytes", "container_id": "/k8s-cronjob/ns1/nightly/job", "namespace": "ns1", "cronjob": "nightly", "container": "job", "node": "node-a"}, got
+          assert apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/sandbox", "nb_node": "node-a"}) is None
+          got = apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/system.slice/kubelet.service", "nb_node": "node-a"})
+          assert got["__name__"] == "container_resources_cpu_usage_seconds_total" and not kept(got["__name__"]), got
+          got = apply({"__name__": "container_net_tcp_successful_connects_total", "container_id": "/k8s/ns1/pod-1/app", "nb_node": "node-a"})
+          assert got == {"__name__": "container_net_tcp_successful_connects_total", "container_id": "/k8s/ns1/pod-1/app"}, got
+          got = apply({"__name__": "node_resources_cpu_usage_seconds_total", "mode": "user", "nb_node": "node-a"})
+          assert got == {"__name__": "node_resources_cpu_usage_seconds_total", "mode": "user", "node": "node-a"}, got
+          for name in ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes", "node_resources_cpu_usage_seconds_total", "node_resources_memory_available_bytes", "container_net_tcp_successful_connects_total", "container_resources_cpu_throttled_seconds_total"):
+              assert kept(name), name
+          for name in ("container_resources_memory_rss_bytes", "container_resources_cpu_usage_seconds_total", "node_resources_memory_cached_bytes"):
+              assert not kept(name), name
+          kd = ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"][0]["relabel_configs"]
+          assert {"source_labels": ["__meta_kubernetes_pod_node_name"], "target_label": "nb_node"} in kd, kd
           dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
           c = dep["spec"]["template"]["spec"]["containers"][0]
           assert "--config=/conf/nudgebee/timeseries.yaml" in c["args"], c["args"]

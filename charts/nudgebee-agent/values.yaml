@@ -983,7 +983,10 @@ clickhouse:
   #   /prometheus/api/v1 on its HTTP port;
   # - a Job after each install and upgrade creates the table (7-day TTL);
   # - the collector scrapes this release's node agents and remote-writes the
-  #   metrics the service map reads (templates/collector-timeseries.yaml). It
+  #   metrics the service map reads, plus container CPU and memory under the
+  #   kubelet's names (container_cpu_usage_seconds_total,
+  #   container_memory_working_set_bytes, with namespace/pod/container/node
+  #   labels) and node CPU and memory (templates/collector-timeseries.yaml). It
   #   does this through a second config file, added by the collector's
   #   extraVolumes, extraVolumeMounts and command.extraArgs: keep those
   #   entries when overriding the lists. Turning this on or off on a running
