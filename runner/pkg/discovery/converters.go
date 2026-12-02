@@ -707,6 +707,12 @@ func nodeInfoMap(n *corev1.Node) map[string]any {
 		"labels":      nonNilLabels(n.Labels),
 		"annotations": wireAnnotations(n.Annotations),
 		"addresses":   addrs,
+		// The cloud's id for the machine (aws:///<zone>/i-…,
+		// gce://<project>/<zone>/<name>, azure:///subscriptions/…). The
+		// Knowledge Graph links the node to its EC2 / GCE / Azure VM on it.
+		// Inside node_info because the collector stores node_info whole;
+		// "" on clusters with no cloud provider (kind, bare metal).
+		"provider_id": n.Spec.ProviderID,
 	}
 }
 
