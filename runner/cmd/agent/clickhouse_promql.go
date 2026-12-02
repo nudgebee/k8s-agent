@@ -63,14 +63,15 @@ func clickhousePromQLURL(cfg *config.Config) string {
 // ClickHouse user and query limits (clickhouseQueryLimits), and leaves the
 // client's configured authorizer for any Prometheus that SetURL points it at
 // later. Set once, at startup: the URL changes at runtime, the authorizer
-// does not.
-func clickhousePromQLRequests(c *prometheus.Client, chURL, user, password string) {
+// does not. It returns the ClickHouse authorizer, for other requests to chURL.
+func clickhousePromQLRequests(c *prometheus.Client, chURL, user, password string) prometheus.Authorizer {
 	var maxWait time.Duration
 	if c.HTTP != nil {
 		maxWait = c.HTTP.Timeout
 	}
 	limits := &clickhouseQueryLimits{auth: prometheus.NewBasicAuth(user, password), maxWait: maxWait}
 	c.Auth = prometheus.ForURL(chURL, limits, c.Auth)
+	return limits
 }
 
 // clickhousePromQLMaxMemory caps one PromQL query's memory in ClickHouse
