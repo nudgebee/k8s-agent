@@ -162,7 +162,7 @@ type ClusterStatus struct {
 }
 
 // ClusterStats is the cluster-stats payload. `the backend` reads
-// `provider` and `k8s_version`; the six provider_* fields + `cluster_name`
+// `provider` and `k8s_version`; the seven provider_* fields + `cluster_name`
 // are consumed by the cloud_account_attrs auto-populate path.
 //
 // The provider_* + cluster_name fields intentionally omit `omitempty` — Python
@@ -178,6 +178,7 @@ type ClusterStats struct {
 	ProviderZone          string `json:"provider_zone"`
 	ProviderProjectID     string `json:"provider_project_id"`
 	ProviderResourceGroup string `json:"provider_resource_group"`
+	ProviderClusterName   string `json:"provider_cluster_name"`
 }
 
 // Datasources is the snapshot the caller assembles before each tick. Fields
@@ -387,6 +388,7 @@ func (s *Service) postOnce(ctx context.Context) error {
 			ProviderZone:          s.Provider.Zone,
 			ProviderProjectID:     s.Provider.ProjectID,
 			ProviderResourceGroup: s.Provider.ResourceGroup,
+			ProviderClusterName:   s.Provider.ClusterName,
 		},
 		ActivityStat: stats,
 		Playbooks:    []any{},
