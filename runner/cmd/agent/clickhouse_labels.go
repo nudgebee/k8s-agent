@@ -148,6 +148,10 @@ func (q clickhouseLabelsQuerier) LabelValues(ctx context.Context, label, start, 
 // labelValuesPathRe matches the Prometheus label-values endpoint.
 var labelValuesPathRe = regexp.MustCompile(`^/api/v1/label/([^/]+)/values$`)
 
+// readAPIPathRe is the Prometheus read API the proxy serves while PromQL goes
+// to ClickHouse.
+var readAPIPathRe = regexp.MustCompile(`^/api/v1/(query|query_range|series|labels|label/[^/]+/values|metadata)$`)
+
 // clickhouseProxy serves the /prometheus-v2 proxy while PromQL goes to
 // ClickHouse: label values from SQL, everything else forwarded to
 // ClickHouse's Prometheus API as the ClickHouse user, with the query limits.
@@ -164,6 +168,18 @@ func (p *clickhouseProxy) handle(ctx context.Context, r *dispatch.GrafanaRequest
 	u, err := url.Parse(r.URL)
 	if err != nil || !strings.HasPrefix(u.Path, "/") || u.Host != "" || u.Scheme != "" || u.User != nil {
 		return textResponse(http.StatusBadRequest, "invalid request URL")
+	}
+	// Read API only. ClickHouse's /prometheus handler also takes remote
+	// write, and the agent's ClickHouse user can insert.
+	method := strings.ToUpper(r.Method)
+	if method == "" {
+		method = http.MethodGet
+	}
+	if method != http.MethodGet && method != http.MethodPost {
+		return textResponse(http.StatusMethodNotAllowed, "method not allowed")
+	}
+	if !readAPIPathRe.MatchString(u.Path) {
+		return textResponse(http.StatusNotFound, "not found")
 	}
 	if m := labelValuesPathRe.FindStringSubmatch(u.Path); m != nil {
 		label, err := url.PathUnescape(m[1])

@@ -258,3 +258,36 @@ func TestPromLabelValuesBodyExecutionError(t *testing.T) {
 		t.Errorf("%d %s", status, body)
 	}
 }
+
+func TestClickhouseProxyReadAPIOnly(t *testing.T) {
+	p, f := newTestCHProxy(t, true)
+	for _, c := range []struct {
+		method, url string
+		want        int
+	}{
+		{"POST", "/api/v1/write", http.StatusNotFound},
+		{"GET", "/api/v1/write", http.StatusNotFound},
+		{"POST", "/api/v1/admin/tsdb/delete_series?match[]=up", http.StatusNotFound},
+		{"GET", "/api/v1/status/config", http.StatusNotFound},
+		{"GET", "/query?query=up", http.StatusNotFound},
+		{"PUT", "/api/v1/query?query=up", http.StatusMethodNotAllowed},
+		{"DELETE", "/api/v1/series", http.StatusMethodNotAllowed},
+	} {
+		resp := p.handle(context.Background(), &dispatch.GrafanaRequest{Method: c.method, URL: c.url,
+			Header: map[string][]string{"Content-Type": {"application/x-protobuf"}}})
+		if resp.StatusCode != c.want {
+			t.Errorf("%s %s: status %d, want %d", c.method, c.url, resp.StatusCode, c.want)
+		}
+	}
+	if len(f.prom) != 0 || len(f.sql) != 0 {
+		t.Errorf("refused requests reached ClickHouse: prom %d, sql %d", len(f.prom), len(f.sql))
+	}
+	for _, u := range []string{"/api/v1/query_range?query=up&start=1&end=2&step=1", "/api/v1/series?match[]=up", "/api/v1/labels", "/api/v1/metadata"} {
+		if resp := p.handle(context.Background(), &dispatch.GrafanaRequest{Method: "GET", URL: u}); resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status %d, want 200", u, resp.StatusCode)
+		}
+	}
+	if resp := p.handle(context.Background(), &dispatch.GrafanaRequest{URL: "/api/v1/query?query=up"}); resp.StatusCode != http.StatusOK {
+		t.Errorf("no method: status %d, want 200 (GET)", resp.StatusCode)
+	}
+}
