@@ -119,15 +119,43 @@ data:
                   replacement: $$2
                 - regex: nb_node
                   action: labeldrop
+            # kube-state-metrics series the runner serves from its informer
+            # cache (runner/pkg/kubestate), for a cluster with no
+            # kube-state-metrics. Only this pipeline scrapes them: a customer's
+            # Prometheus scrapes the runner's /metrics, not this path, so a
+            # cluster that runs kube-state-metrics never gets them twice.
+            - job_name: nudgebee-runner-kube-state
+              scrape_interval: 30s
+              scrape_timeout: 20s
+              metrics_path: /metrics/kube-state
+              honor_labels: true
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    own_namespace: true
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_label_app]
+                  regex: {{ include "nudgebee-agent.fullname" . }}-runner
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_container_name]
+                  regex: runner
+                  action: keep
+                - source_labels: [__meta_kubernetes_pod_phase]
+                  regex: Pending|Succeeded|Failed|Completed
+                  action: drop
+                # The runner declares no container port; it listens on 5000.
+                - source_labels: [__meta_kubernetes_pod_ip]
+                  target_label: __address__
+                  replacement: $$1:5000
     processors:
       # Only the metrics the service map reads (runner/pkg/servicemap/queries.go),
-      # plus container and node CPU and memory (renamed above) for rightsizing,
-      # anomalies and charts.
+      # plus container and node CPU and memory (renamed above) and the runner's
+      # kube-state-metrics series, for rightsizing, anomalies and charts.
       filter/node_agent_ts:
         error_mode: ignore
         metrics:
           metric:
-            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$")
+            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$") and not IsMatch(name, "^kube_")
     exporters:
       # Writes as the clickhouse exporter's user: the read-only user can't insert.
       prometheus_remote_write/clickhouse_ts:

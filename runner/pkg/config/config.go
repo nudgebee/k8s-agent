@@ -9,6 +9,8 @@
 //	CLUSTER_NAME               - cluster name (informational)
 //	TIMESERIES_CLUSTER         - cluster label on ClickHouse's TimeSeries data; filters
 //	                             PromQL sent to ClickHouse (empty = no filter)
+//	KUBE_STATE_METRICS_ENABLED - serve kube-state-metrics series from the informer
+//	                             cache at /metrics/kube-state (default false)
 package config
 
 import (
@@ -32,6 +34,10 @@ type Config struct {
 	// node-agent metrics it writes to ClickHouse's TimeSeries table. Kept
 	// apart from ClusterName, which the runner also reports to the backend.
 	TimeSeriesCluster string
+	// KubeStateMetricsEnabled serves a subset of kube-state-metrics from the
+	// informer cache at /metrics/kube-state, for the collector to write to
+	// ClickHouse's TimeSeries table (pkg/kubestate).
+	KubeStateMetricsEnabled bool
 
 	// Optional datasource URLs. Empty = subsystem disabled.
 	PrometheusURL     string
@@ -327,19 +333,20 @@ type Config struct {
 // produce an error; missing optional fields are left blank.
 func FromEnv() (*Config, error) {
 	c := &Config{
-		AuthSecretKey:         os.Getenv("NUDGEBEE_AUTH_SECRET_KEY"),
-		RelaySigningPublicKey: os.Getenv("RELAY_SIGNING_PUBLIC_KEY"),
-		RelayURL:              os.Getenv("WEBSOCKET_RELAY_ADDRESS"),
-		BackendEndpoint:       os.Getenv("NUDGEBEE_ENDPOINT"),
-		AccountID:             os.Getenv("ACCOUNT_ID"),
-		ClusterName:           os.Getenv("CLUSTER_NAME"),
-		TimeSeriesCluster:     os.Getenv("TIMESERIES_CLUSTER"),
-		PrometheusURL:         os.Getenv("PROMETHEUS_URL"),
-		PrometheusHeaders:     os.Getenv("PROMETHEUS_HEADERS"), // matches runner.yaml secret
-		LokiURL:               os.Getenv("LOKI_URL"),
-		LokiHeaders:           os.Getenv("LOKI_EXTRA_HEADER"), // matches runner.yaml secret
-		LokiUsername:          os.Getenv("LOKI_USERNAME"),
-		LokiPassword:          os.Getenv("LOKI_PASSWORD"),
+		AuthSecretKey:           os.Getenv("NUDGEBEE_AUTH_SECRET_KEY"),
+		RelaySigningPublicKey:   os.Getenv("RELAY_SIGNING_PUBLIC_KEY"),
+		RelayURL:                os.Getenv("WEBSOCKET_RELAY_ADDRESS"),
+		BackendEndpoint:         os.Getenv("NUDGEBEE_ENDPOINT"),
+		AccountID:               os.Getenv("ACCOUNT_ID"),
+		ClusterName:             os.Getenv("CLUSTER_NAME"),
+		TimeSeriesCluster:       os.Getenv("TIMESERIES_CLUSTER"),
+		KubeStateMetricsEnabled: envBool("KUBE_STATE_METRICS_ENABLED", false),
+		PrometheusURL:           os.Getenv("PROMETHEUS_URL"),
+		PrometheusHeaders:       os.Getenv("PROMETHEUS_HEADERS"), // matches runner.yaml secret
+		LokiURL:                 os.Getenv("LOKI_URL"),
+		LokiHeaders:             os.Getenv("LOKI_EXTRA_HEADER"), // matches runner.yaml secret
+		LokiUsername:            os.Getenv("LOKI_USERNAME"),
+		LokiPassword:            os.Getenv("LOKI_PASSWORD"),
 
 		PrometheusDiscoveryEnabled: envBool("PROMETHEUS_DISCOVERY_ENABLED", true),
 

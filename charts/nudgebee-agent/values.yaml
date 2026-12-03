@@ -990,7 +990,11 @@ clickhouse:
   #   does this through a second config file, added by the collector's
   #   extraVolumes, extraVolumeMounts and command.extraArgs: keep those
   #   entries when overriding the lists. Turning this on or off on a running
-  #   install reaches the collector when its pod restarts.
+  #   install reaches the collector when its pod restarts;
+  # - the runner serves a subset of kube-state-metrics (pod requests, limits,
+  #   phase and owners, workload replicas, HPAs, node allocatable) from its
+  #   informer cache at /metrics/kube-state, which only this pipeline scrapes,
+  #   so a cluster with no kube-state-metrics still has them.
   # The pipeline scrapes every node agent, so the collector needs more memory:
   # the 2Gi default of opentelemetry-collector.resources.limits.memory covers
   # about 30 nodes (a 24-node cluster runs at about 1.3GiB); raise it on larger

@@ -30,6 +30,8 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
+	promclient "github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -47,6 +49,7 @@ import (
 	"github.com/nudgebee/nudgebee-agent/pkg/grafana"
 	"github.com/nudgebee/nudgebee-agent/pkg/k8swatch"
 	"github.com/nudgebee/nudgebee-agent/pkg/kube"
+	"github.com/nudgebee/nudgebee-agent/pkg/kubestate"
 	"github.com/nudgebee/nudgebee-agent/pkg/metrics"
 	"github.com/nudgebee/nudgebee-agent/pkg/mutate"
 	"github.com/nudgebee/nudgebee-agent/pkg/observability/chronosphere"
@@ -1022,6 +1025,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	smSvc.Inventory = smInventory
 	logger.Info("service map inventory", "inventory", string(smInventory))
 
+	// kube-state-metrics series from the same informers, for the collector to
+	// write to ClickHouse's TimeSeries table. Asked for here, before the
+	// factory starts, like the service map's cache.
+	var kubeStateHandler http.Handler
+	if cfg.KubeStateMetricsEnabled {
+		if sharedFactory == nil {
+			logger.Warn("KUBE_STATE_METRICS_ENABLED needs DISCOVERY_ENABLED or K8S_WATCH_ENABLED; not serving /metrics/kube-state")
+		} else {
+			ksReg := promclient.NewRegistry()
+			ksReg.MustRegister(kubestate.New(sharedFactory))
+			kubeStateHandler = promhttp.HandlerFor(ksReg, promhttp.HandlerOpts{})
+			logger.Info("serving kube-state-metrics from the informer cache", "path", "/metrics/kube-state")
+		}
+	}
+
 	// Keep looking for a Prometheus we could not find at boot, and point the
 	// client at the first one that appears. Everything downstream reads the URL
 	// per request, so no restart and no re-registration is needed.
@@ -1206,6 +1224,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		mux := http.NewServeMux()
 		mux.Handle("/", fwd.Mux())
 		mux.Handle("/metrics", mreg.Handler())
+		if kubeStateHandler != nil {
+			mux.Handle("/metrics/kube-state", kubeStateHandler)
+		}
 		mux.HandleFunc("/readyz", readyzHandler(ids))
 		// pprof: the runner exhibits transient heap bursts (live heap stays
 		// small, heap_sys spikes to >1.5GB then releases). Expose the
