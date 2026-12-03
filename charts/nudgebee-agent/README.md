@@ -47,6 +47,21 @@ helm uninstall nudgebee-agent -n nudgebee-agent
 
 ClickHouse volumes are not deleted on uninstall.
 
+### Private images and vulnerability scans (0.1.32 and later)
+
+From 0.1.32 the agent no longer copies a workload's pull secrets for image scans
+(`runner.scannerAutoCopyPullSecrets` defaults to `false`, because copying them needs
+access to Secrets). Images from a registry that needs credentials are then reported as
+unscannable. To scan them, do one of:
+
+- add the registry's pull secret to `runnerServiceAccount.imagePullSecrets`; scan and
+  script pods carry it too;
+- set `runner.scannerAutoCopyPullSecrets: true`, which lets the runner `get` Secrets in
+  every namespace.
+
+After the change, start a rescan with **Scan Image** on a workload that uses the image.
+Otherwise one image per registry is retried each day.
+
 ## Common settings
 
 | Value | Default | Effect |
