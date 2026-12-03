@@ -325,10 +325,31 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// query API once a probe finds node-agent data there (see the watcher
 	// below); ForURL keeps each backend's auth.
 	chPromQL := clickhousePromQLURL(cfg)
+	// While PromQL goes to ClickHouse, label-values lookups are answered from
+	// the TimeSeries table with SQL (clickhouse_labels.go), and the
+	// /prometheus-v2 proxy goes to ClickHouse as the ClickHouse user.
+	var chLabels *clickhouseLabels
+	var chProxy *clickhouseProxy
 	if chPromQL != "" {
-		clickhousePromQLRequests(promClient, chPromQL, cfg.ClickHouseUser, cfg.ClickHousePassword)
+		chAuth := clickhousePromQLRequests(promClient, chPromQL, cfg.ClickHouseUser, cfg.ClickHousePassword)
+		chLabels = &clickhouseLabels{
+			ch: chclient.New(chclient.Config{
+				Host:       cfg.ClickHouseHost,
+				Port:       cfg.ClickHousePort,
+				User:       cfg.ClickHouseUser,
+				Password:   cfg.ClickHousePassword,
+				Database:   cfg.ClickHouseDB,
+				SSLEnabled: cfg.ClickHouseSSL,
+			}),
+			cluster: cfg.TimeSeriesCluster,
+			active:  func() bool { return promBackend(promClient, chPromQL) == promBackendClickHouse },
+		}
+		chProxy = &clickhouseProxy{labels: chLabels, url: chPromQL, auth: chAuth, http: promClient.HTTP}
 	}
 	ph := prometheus.Handlers(promClient)
+	if chLabels != nil {
+		ph["prometheus_label_values"] = chLabels.rawLabelValuesHandler(ph["prometheus_label_values"])
+	}
 	maps.Copy(handlers, ph)
 	for name := range ph {
 		lightActions[name] = struct{}{}
@@ -338,7 +359,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// Enrichers: prometheus_enricher / prometheus_queries_enricher
 	// produce Finding-shaped responses; api-server's relay.ExecuteAndExtractResponse
 	// walks findings[].evidence[].data.
-	promEnr := enrichers.NewPrometheusEnricher(promClient, cfg.AccountID)
+	promQuerier := enrichers.PromClientQuerier(promClient)
+	if chLabels != nil {
+		promQuerier = clickhouseLabelsQuerier{PromQuerier: promQuerier, labels: chLabels}
+	}
+	promEnr := enrichers.NewPrometheusEnricherWithQuerier(promQuerier, cfg.AccountID)
 	handlers["prometheus_enricher"] = func(ctx context.Context, p map[string]any) (any, error) {
 		return promEnr.HandleEnricher(ctx, p)
 	}
@@ -954,7 +979,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// only shows up later. Not the ClickHouse fallback: the proxy does not
 		// carry the client's authorizer.
 		gp.PrometheusURLFn = prometheusProxyURL(promClient, chPromQL)
-		disp.SetGrafana(&grafanaAdapter{p: gp})
+		disp.SetGrafana(&grafanaAdapter{p: gp, ch: chProxy})
 		if grafanaURL != "" {
 			logger.Info("grafana proxy enabled", "url", redact.URL(grafanaURL))
 		} else {
@@ -1529,8 +1554,12 @@ func toPodshellRequest(r *dispatch.TerminalRequest) *podshell.Request {
 }
 
 // grafanaAdapter bridges pkg/dispatch's GrafanaHandler interface to
-// pkg/grafana.Proxy.
-type grafanaAdapter struct{ p *grafana.Proxy }
+// pkg/grafana.Proxy. ch, when set, serves the Prometheus proxy while PromQL
+// goes to ClickHouse.
+type grafanaAdapter struct {
+	p  *grafana.Proxy
+	ch *clickhouseProxy
+}
 
 func (a *grafanaAdapter) HandleGrafana(ctx context.Context, r *dispatch.GrafanaRequest) any {
 	return a.p.HandleGrafana(ctx, &grafana.Request{
@@ -1553,6 +1582,9 @@ func (a *grafanaAdapter) HandleAPI(ctx context.Context, baseURL string, r *dispa
 }
 
 func (a *grafanaAdapter) HandlePrometheus(ctx context.Context, r *dispatch.GrafanaRequest) any {
+	if a.ch != nil && a.ch.labels.active() {
+		return a.ch.handle(ctx, r)
+	}
 	return a.p.HandlePrometheus(ctx, &grafana.Request{
 		Method:        r.Method,
 		URL:           r.URL,

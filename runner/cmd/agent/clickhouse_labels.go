@@ -1,0 +1,312 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	chclient "github.com/nudgebee/nudgebee-agent/pkg/clickhouse"
+	"github.com/nudgebee/nudgebee-agent/pkg/dispatch"
+	"github.com/nudgebee/nudgebee-agent/pkg/enrichers"
+	"github.com/nudgebee/nudgebee-agent/pkg/grafana"
+	"github.com/nudgebee/nudgebee-agent/pkg/observability/prometheus"
+	"github.com/nudgebee/nudgebee-agent/pkg/redact"
+)
+
+// timeSeriesTable is the table the chart's ClickHouse serves its Prometheus
+// API from (prometheus_api_v1 handler in 20_timeseries.xml).
+const timeSeriesTable = "default.node_agent_ts"
+
+// clickhouseLabelTimeout bounds one label-values lookup in ClickHouse when the
+// caller sets no deadline.
+const clickhouseLabelTimeout = 30 * time.Second
+
+// clickhouseLabels answers Prometheus label-values lookups from the
+// TimeSeries table with SQL while PromQL goes to ClickHouse. ClickHouse's own
+// /api/v1/label/<name>/values reads every series' label map, which on a
+// cluster with pod churn runs out of memory (see chclient.LabelValuesQuery).
+type clickhouseLabels struct {
+	ch      *chclient.Client
+	cluster string
+	// active reports whether PromQL currently goes to ClickHouse.
+	active func() bool
+}
+
+// values runs one lookup. params are the Prometheus API's: start, end,
+// match[] and limit.
+func (l *clickhouseLabels) values(ctx context.Context, label string, params url.Values) ([]string, error) {
+	q := chclient.LabelValuesQuery{
+		Table:     timeSeriesTable,
+		Label:     label,
+		Cluster:   l.cluster,
+		MaxMemory: clickhousePromQLMaxMemory,
+	}
+	var err error
+	if q.Start, err = parsePromTime(params.Get("start")); err != nil {
+		return nil, badData{fmt.Errorf("invalid start: %w", err)}
+	}
+	if q.End, err = parsePromTime(params.Get("end")); err != nil {
+		return nil, badData{fmt.Errorf("invalid end: %w", err)}
+	}
+	for _, s := range params["match[]"] {
+		sel, err := chclient.ParseSelector(s)
+		if err != nil {
+			return nil, badData{err}
+		}
+		q.Selectors = append(q.Selectors, sel)
+	}
+	if v := params.Get("limit"); v != "" {
+		if q.Limit, err = strconv.Atoi(v); err != nil || q.Limit < 0 {
+			return nil, badData{fmt.Errorf("invalid limit %q", v)}
+		}
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, clickhouseLabelTimeout)
+		defer cancel()
+	}
+	dl, _ := ctx.Deadline()
+	q.MaxExecution = max(time.Second, time.Until(dl))
+	if _, err := q.SQL(); err != nil {
+		return nil, badData{err}
+	}
+	return l.ch.TimeSeriesLabelValues(ctx, q)
+}
+
+// badData is a request the lookup refuses (Prometheus' bad_data).
+type badData struct{ error }
+
+// parsePromTime parses a Prometheus API time: RFC 3339 or Unix seconds.
+// "" is the zero time (unbounded).
+func parsePromTime(s string) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		// ±9e15 s (~285 million years) keeps UnixMilli inside int64.
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < -9e15 || f > 9e15 {
+			return time.Time{}, fmt.Errorf("%q is not a time", s)
+		}
+		sec, frac := math.Modf(f)
+		return time.Unix(int64(sec), int64(frac*1e9)).UTC(), nil
+	}
+	return time.Parse(time.RFC3339Nano, s)
+}
+
+// promLabelValuesBody renders a lookup's result as Prometheus does, with its
+// HTTP status.
+func promLabelValuesBody(values []string, err error) (int, []byte) {
+	if err == nil {
+		if values == nil {
+			values = []string{}
+		}
+		b, _ := json.Marshal(map[string]any{"status": "success", "data": values})
+		return http.StatusOK, b
+	}
+	status, kind := http.StatusUnprocessableEntity, "execution"
+	var bd badData
+	if errors.As(err, &bd) {
+		status, kind = http.StatusBadRequest, "bad_data"
+	}
+	b, _ := json.Marshal(map[string]any{"status": "error", "errorType": kind, "error": redact.Text(err.Error())})
+	return status, b
+}
+
+// clickhouseLabelsQuerier serves the prometheus_labels action: label values
+// from ClickHouse while PromQL goes there, and from the Prometheus client
+// otherwise.
+type clickhouseLabelsQuerier struct {
+	enrichers.PromQuerier
+	labels *clickhouseLabels
+}
+
+func (q clickhouseLabelsQuerier) LabelValues(ctx context.Context, label, start, end string, match []string) ([]byte, error) {
+	if !q.labels.active() {
+		return q.PromQuerier.LabelValues(ctx, label, start, end, match)
+	}
+	params := url.Values{"match[]": match}
+	params.Set("start", start)
+	params.Set("end", end)
+	values, err := q.labels.values(ctx, label, params)
+	if err != nil {
+		return nil, err
+	}
+	_, body := promLabelValuesBody(values, nil)
+	return body, nil
+}
+
+// labelValuesPathRe matches the Prometheus label-values endpoint.
+var labelValuesPathRe = regexp.MustCompile(`^/api/v1/label/([^/]+)/values$`)
+
+// readAPIPathRe is the Prometheus read API the proxy serves while PromQL goes
+// to ClickHouse.
+var readAPIPathRe = regexp.MustCompile(`^/api/v1/(query|query_range|series|labels|label/[^/]+/values|metadata)$`)
+
+// clickhouseProxy serves the /prometheus-v2 proxy while PromQL goes to
+// ClickHouse: label values from SQL, everything else forwarded to
+// ClickHouse's Prometheus API as the ClickHouse user, with the query limits.
+// The Grafana proxy can't go there: it sends Grafana's credentials and
+// PROMETHEUS_HEADERS.
+type clickhouseProxy struct {
+	labels *clickhouseLabels
+	url    string // ClickHouse's Prometheus API base
+	auth   prometheus.Authorizer
+	http   *http.Client
+}
+
+func (p *clickhouseProxy) handle(ctx context.Context, r *dispatch.GrafanaRequest) *grafana.Response {
+	u, err := url.Parse(r.URL)
+	if err != nil || !strings.HasPrefix(u.Path, "/") || u.Host != "" || u.Scheme != "" || u.User != nil {
+		return textResponse(http.StatusBadRequest, "invalid request URL")
+	}
+	// Read API only. ClickHouse's /prometheus handler also takes remote
+	// write, and the agent's ClickHouse user can insert.
+	method := strings.ToUpper(r.Method)
+	if method == "" {
+		method = http.MethodGet
+	}
+	if method != http.MethodGet && method != http.MethodPost {
+		return textResponse(http.StatusMethodNotAllowed, "method not allowed")
+	}
+	if !readAPIPathRe.MatchString(u.Path) {
+		return textResponse(http.StatusNotFound, "not found")
+	}
+	if m := labelValuesPathRe.FindStringSubmatch(u.Path); m != nil {
+		label, err := url.PathUnescape(m[1])
+		if err != nil {
+			return textResponse(http.StatusBadRequest, "invalid label name")
+		}
+		params := u.Query()
+		if strings.EqualFold(r.Method, http.MethodPost) {
+			body, err := base64.StdEncoding.DecodeString(r.Body)
+			if err != nil {
+				return textResponse(http.StatusBadRequest, "invalid base64 body")
+			}
+			form, err := url.ParseQuery(string(body))
+			if err != nil {
+				return textResponse(http.StatusBadRequest, "invalid form body")
+			}
+			for k, vs := range form {
+				params[k] = append(params[k], vs...)
+			}
+		}
+		status, body := promLabelValuesBody(p.labels.values(ctx, label, params))
+		return jsonResponse(status, body)
+	}
+	return p.forward(ctx, r, u)
+}
+
+// forward sends the request to ClickHouse's Prometheus API. Only the
+// Content-Type of the caller's headers goes: the ClickHouse user is the
+// agent's, not the caller's.
+func (p *clickhouseProxy) forward(ctx context.Context, r *dispatch.GrafanaRequest, u *url.URL) *grafana.Response {
+	method := r.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	var body io.Reader
+	if r.Body != "" {
+		b, err := base64.StdEncoding.DecodeString(r.Body)
+		if err != nil {
+			return textResponse(http.StatusBadRequest, "invalid base64 body")
+		}
+		body = strings.NewReader(string(b))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.url+u.RequestURI(), body)
+	if err != nil {
+		return textResponse(http.StatusBadRequest, "build request: "+err.Error())
+	}
+	if ct := http.Header(r.Header).Get("Content-Type"); ct != "" {
+		req.Header.Set("Content-Type", ct)
+	}
+	if err := p.auth.Apply(ctx, req); err != nil {
+		return textResponse(http.StatusInternalServerError, "clickhouse auth: "+err.Error())
+	}
+	resp, err := p.http.Do(req)
+	if err != nil {
+		return textResponse(http.StatusBadGateway, "upstream error: "+redact.Text(err.Error()))
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return textResponse(http.StatusBadGateway, "read upstream body: "+err.Error())
+	}
+	return &grafana.Response{
+		StatusCode:    resp.StatusCode,
+		ContentLength: len(raw),
+		Body:          base64.StdEncoding.EncodeToString(raw),
+		Header:        map[string][]string{"Content-Type": {resp.Header.Get("Content-Type")}},
+	}
+}
+
+func jsonResponse(status int, body []byte) *grafana.Response {
+	return &grafana.Response{
+		StatusCode:    status,
+		ContentLength: len(body),
+		Body:          base64.StdEncoding.EncodeToString(body),
+		Header:        map[string][]string{"Content-Type": {"application/json"}},
+	}
+}
+
+func textResponse(status int, msg string) *grafana.Response {
+	return &grafana.Response{
+		StatusCode:    status,
+		ContentLength: len(msg),
+		Body:          base64.StdEncoding.EncodeToString([]byte(msg)),
+		Header:        map[string][]string{"Content-Type": {"text/plain"}},
+	}
+}
+
+// rawLabelValuesHandler wraps the prometheus_label_values action (the raw
+// /api/v1/label/<name>/values passthrough): from ClickHouse while PromQL goes
+// there, otherwise next.
+func (l *clickhouseLabels) rawLabelValuesHandler(next dispatch.Handler) dispatch.Handler {
+	return func(ctx context.Context, p map[string]any) (any, error) {
+		if !l.active() {
+			return next(ctx, p)
+		}
+		params := url.Values{"match[]": paramStrings(p, "match[]")}
+		for _, k := range []string{"start", "end", "limit"} {
+			if v, _ := p[k].(string); v != "" {
+				params.Set(k, v)
+			}
+		}
+		label, _ := p["label"].(string)
+		values, err := l.values(ctx, label, params)
+		if err != nil {
+			return nil, err
+		}
+		_, body := promLabelValuesBody(values, nil)
+		return json.RawMessage(body), nil
+	}
+}
+
+// paramStrings reads a []string action param sent as []string, []any of
+// strings, or one string.
+func paramStrings(p map[string]any, key string) []string {
+	switch v := p[key].(type) {
+	case string:
+		return []string{v}
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, e := range v {
+			if s, ok := e.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
