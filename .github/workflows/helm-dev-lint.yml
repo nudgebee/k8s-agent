@@ -387,6 +387,10 @@ jobs:
               assert users is None or not any("enable_time_series_aggregate_functions" in v for v in users["data"].values()), "preview setting rendered"
               assert job is None and role is None, "Job or RoleBinding rendered"
               assert col is None or ts == {}, ts
+              for d in docs:
+                  if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner":
+                      names = [e["name"] for e in d["spec"]["template"]["spec"]["containers"][0].get("env", [])]
+                      assert "KUBE_STATE_METRICS_ENABLED" not in names, "runner serves kube-state series with no pipeline"
               sys.exit(0)
           xml = ch["data"]["20_timeseries.xml"]
           for want in ("<url_prefix>/prometheus/api/v1</url_prefix>", "<type>prometheus_api_v1</type>", "<table>node_agent_ts</table>", "<defaults/>"):
@@ -430,7 +434,7 @@ jobs:
                           del labels[r["target_label"]]
               return labels
           keep = re.findall(r"IsMatch\(name, \"([^\"]+)\"\)", ts["processors"]["filter/node_agent_ts"]["metrics"]["metric"][0])
-          assert len(keep) == 2, keep
+          assert len(keep) == 3, keep
           def kept(name):
               return any(re.search(p, name) for p in keep)
           got = apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/app", "nb_node": "node-a"})
@@ -448,6 +452,19 @@ jobs:
               assert kept(name), name
           for name in ("container_resources_memory_rss_bytes", "container_resources_cpu_usage_seconds_total", "node_resources_memory_cached_bytes"):
               assert not kept(name), name
+          # The kube-state-metrics series the runner serves: a job of their own, on a
+          # path a customer Prometheus does not scrape, and the runner
+          # serves them only while the pipeline does.
+          ks = next(c for c in ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"] if c["job_name"] == "nudgebee-runner-kube-state")
+          assert ks["metrics_path"] == "/metrics/kube-state", ks
+          assert {"source_labels": ["__meta_kubernetes_pod_label_app"], "regex": "nudgebee-agent-runner", "action": "keep"} in ks["relabel_configs"], ks
+          assert {"source_labels": ["__meta_kubernetes_pod_ip"], "target_label": "__address__", "replacement": "$$1:5000"} in ks["relabel_configs"], ks
+          assert {"target_label": "instance", "replacement": "nudgebee-agent-runner"} in ks["relabel_configs"], ks
+          for name in ("kube_pod_container_resource_requests", "kube_pod_owner", "kube_node_status_allocatable"):
+              assert kept(name), name
+          runner = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
+          env = {e["name"]: e.get("value") for e in runner["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert env.get("KUBE_STATE_METRICS_ENABLED") == "true", env.get("KUBE_STATE_METRICS_ENABLED")
           kd = ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"][0]["relabel_configs"]
           assert {"source_labels": ["__meta_kubernetes_pod_node_name"], "target_label": "nb_node"} in kd, kd
           dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
