@@ -89,6 +89,35 @@ func TestConvertDaemonSet(t *testing.T) {
 	}
 }
 
+// The node's providerID rides inside node_info — the collector stores node_info
+// whole into k8s_nodes.meta, and the Knowledge Graph reads
+// meta.node_info.provider_id to link the node to its cloud VM.
+func TestConvertNode_ProviderIDInNodeInfo(t *testing.T) {
+	for _, id := range []string{
+		"aws:///us-east-1a/i-0123456789abcdef0",
+		"gce://example-project/us-central1-a/gke-pool-1-abcd",
+		"azure:///subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/mc_rg_aks_eastus/providers/Microsoft.Compute/virtualMachineScaleSets/aks-pool-1-vmss/virtualMachines/0",
+		"", // no cloud provider (kind, bare metal)
+	} {
+		n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}, Spec: corev1.NodeSpec{ProviderID: id}}
+		got, ok := convertNode(n)
+		if !ok {
+			t.Fatalf("convertNode(%q) returned ok=false", id)
+		}
+		m, ok := got.(map[string]any)
+		if !ok {
+			t.Fatalf("convertNode returned %T, want map[string]any", got)
+		}
+		info, ok := m["node_info"].(map[string]any)
+		if !ok {
+			t.Fatalf("node_info missing or wrong type")
+		}
+		if info["provider_id"] != id {
+			t.Errorf("node_info.provider_id = %v, want %q", info["provider_id"], id)
+		}
+	}
+}
+
 func TestConvertNode(t *testing.T) {
 	n := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"role": "worker"}},
