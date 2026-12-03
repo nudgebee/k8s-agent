@@ -35,7 +35,7 @@ func TestParseSelector(t *testing.T) {
 			t.Errorf("ParseSelector(%q) = %v, want %v", c.in, got, c.want)
 		}
 	}
-	for _, bad := range []string{"", "{}", "{a}", `{a="b"`, "m{", `{a=b}`, `{a="b"} x`, `{a~"b"}`, `{a="unterminated}`} {
+	for _, bad := range []string{"", "{}", "{a}", `{a="b"`, "m{", `{a=b}`, `{a="b"} x`, `{a~"b"}`, `{a="unterminated}`, "{\u00ea=\"x\"}", "{a\u00ea=\"x\"}"} {
 		if got, err := ParseSelector(bad); err == nil {
 			t.Errorf("ParseSelector(%q) = %v, want an error", bad, got)
 		}

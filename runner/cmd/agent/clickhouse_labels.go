@@ -93,7 +93,8 @@ func parsePromTime(s string) (time.Time, error) {
 		return time.Time{}, nil
 	}
 	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		if math.IsNaN(f) || math.IsInf(f, 0) {
+		// ±9e15 s (~285 million years) keeps UnixMilli inside int64.
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < -9e15 || f > 9e15 {
 			return time.Time{}, fmt.Errorf("%q is not a time", s)
 		}
 		sec, frac := math.Modf(f)

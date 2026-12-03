@@ -241,7 +241,7 @@ func TestParsePromTime(t *testing.T) {
 			t.Errorf("parsePromTime(%q) = %v, %v; want %v", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"NaN", "Inf", "yesterday"} {
+	for _, bad := range []string{"NaN", "Inf", "yesterday", "1e300", "-1e300"} {
 		if _, err := parsePromTime(bad); err == nil {
 			t.Errorf("parsePromTime(%q): want an error", bad)
 		}

@@ -43,6 +43,7 @@ type LabelValuesQuery struct {
 
 var (
 	labelNameRe  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	labelNameAt  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*`)
 	metricNameRe = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*`)
 	tableNameRe  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$`)
 )
@@ -299,15 +300,13 @@ func (p *selectorParser) matcher() (Matcher, error) {
 		}
 		name = v
 	} else {
-		j := p.i
-		for j < len(p.s) && (p.s[j] == '_' || unicode.IsLetter(rune(p.s[j])) || (j > p.i && unicode.IsDigit(rune(p.s[j])))) {
-			j++
-		}
-		if j == p.i {
+		// An unquoted label name is ASCII [a-zA-Z_][a-zA-Z0-9_]*; other
+		// names must be quoted (handled above).
+		name = labelNameAt.FindString(p.s[p.i:])
+		if name == "" {
 			return Matcher{}, fmt.Errorf("expected a label name at %q", p.s[p.i:])
 		}
-		name = p.s[p.i:j]
-		p.i = j
+		p.i += len(name)
 	}
 	p.space()
 	var op string
