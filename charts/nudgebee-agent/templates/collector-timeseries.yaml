@@ -147,6 +147,13 @@ data:
                 - source_labels: [__meta_kubernetes_pod_ip]
                   target_label: __address__
                   replacement: $$1:5000
+                # One instance for every runner pod: during a rollout the old
+                # and new pods are both scraped, and with the pod IP as
+                # instance each would write its own copy of every series (sums
+                # doubled, new series ids on each restart). With one instance
+                # they write the same series.
+                - target_label: instance
+                  replacement: {{ include "nudgebee-agent.fullname" . }}-runner
     processors:
       # Only the metrics the service map reads (runner/pkg/servicemap/queries.go),
       # plus container and node CPU and memory (renamed above) and the runner's

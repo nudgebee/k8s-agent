@@ -1034,7 +1034,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			logger.Warn("KUBE_STATE_METRICS_ENABLED needs DISCOVERY_ENABLED or K8S_WATCH_ENABLED; not serving /metrics/kube-state")
 		} else {
 			ksReg := promclient.NewRegistry()
-			ksReg.MustRegister(kubestate.New(sharedFactory))
+			ksReg.MustRegister(kubestate.New(sharedFactory, logger))
 			kubeStateHandler = promhttp.HandlerFor(ksReg, promhttp.HandlerOpts{})
 			logger.Info("serving kube-state-metrics from the informer cache", "path", "/metrics/kube-state")
 		}

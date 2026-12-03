@@ -9,8 +9,12 @@
 package kubestate
 
 import (
+	"log/slog"
 	"regexp"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
@@ -28,9 +32,11 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-// Collector is a prometheus.Collector over the informer cache. It reports
-// nothing until every informer it reads has synced, so a scrape right after
-// start never looks like an empty cluster.
+// Collector is a prometheus.Collector over the informer cache. Each family
+// reports nothing until the informer it reads has synced, so a scrape right
+// after start never looks like an empty cluster. An informer that never syncs
+// (an API the cluster doesn't serve, or a watch its RBAC forbids) only blanks
+// its own families, and is logged once.
 type Collector struct {
 	pods         corelisters.PodLister
 	nodes        corelisters.NodeLister
@@ -40,14 +46,26 @@ type Collector struct {
 	daemonSets   appslisters.DaemonSetLister
 	jobs         batchlisters.JobLister
 	hpas         autoscalinglisters.HorizontalPodAutoscalerLister
-	synced       []cache.InformerSynced
+
+	synced  map[string]cache.InformerSynced // by resource
+	logger  *slog.Logger
+	started time.Time
+	warned  sync.Map // resource -> struct{}
 }
+
+// unsyncedWarnAfter is how long an informer may take to sync before its
+// families' absence is logged.
+const unsyncedWarnAfter = 5 * time.Minute
 
 // New asks f for the informers the collector reads. Call it before f is
 // started.
-func New(f informers.SharedInformerFactory) *Collector {
+func New(f informers.SharedInformerFactory, logger *slog.Logger) *Collector {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	core, apps := f.Core().V1(), f.Apps().V1()
-	c := &Collector{
+	hpas := f.Autoscaling().V2().HorizontalPodAutoscalers()
+	return &Collector{
 		pods:         core.Pods().Lister(),
 		nodes:        core.Nodes().Lister(),
 		replicaSets:  apps.ReplicaSets().Lister(),
@@ -55,19 +73,34 @@ func New(f informers.SharedInformerFactory) *Collector {
 		statefulSets: apps.StatefulSets().Lister(),
 		daemonSets:   apps.DaemonSets().Lister(),
 		jobs:         f.Batch().V1().Jobs().Lister(),
-		hpas:         f.Autoscaling().V2().HorizontalPodAutoscalers().Lister(),
+		hpas:         hpas.Lister(),
+		synced: map[string]cache.InformerSynced{
+			"pods":                     core.Pods().Informer().HasSynced,
+			"nodes":                    core.Nodes().Informer().HasSynced,
+			"replicasets":              apps.ReplicaSets().Informer().HasSynced,
+			"deployments":              apps.Deployments().Informer().HasSynced,
+			"statefulsets":             apps.StatefulSets().Informer().HasSynced,
+			"daemonsets":               apps.DaemonSets().Informer().HasSynced,
+			"jobs":                     f.Batch().V1().Jobs().Informer().HasSynced,
+			"horizontalpodautoscalers": hpas.Informer().HasSynced,
+		},
+		logger:  logger,
+		started: time.Now(),
 	}
-	c.synced = []cache.InformerSynced{
-		core.Pods().Informer().HasSynced,
-		core.Nodes().Informer().HasSynced,
-		apps.ReplicaSets().Informer().HasSynced,
-		apps.Deployments().Informer().HasSynced,
-		apps.StatefulSets().Informer().HasSynced,
-		apps.DaemonSets().Informer().HasSynced,
-		f.Batch().V1().Jobs().Informer().HasSynced,
-		f.Autoscaling().V2().HorizontalPodAutoscalers().Informer().HasSynced,
+}
+
+// ready reports whether resource's informer has synced, and logs once when
+// it still hasn't after unsyncedWarnAfter.
+func (c *Collector) ready(resource string) bool {
+	if c.synced[resource]() {
+		return true
 	}
-	return c
+	if time.Since(c.started) > unsyncedWarnAfter {
+		if _, loaded := c.warned.LoadOrStore(resource, struct{}{}); !loaded {
+			c.logger.Warn("kube-state series not served: informer has not synced", "resource", resource, "after", time.Since(c.started).Round(time.Second))
+		}
+	}
+	return false
 }
 
 func desc(name, help string, labels ...string) *prometheus.Desc {
@@ -154,52 +187,63 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 
 // Collect implements prometheus.Collector.
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
-	for _, ok := range c.synced {
-		if !ok() {
-			return
-		}
-	}
 	all := labels.Everything()
-	if pods, err := c.pods.List(all); err == nil {
-		for _, p := range pods {
-			collectPod(ch, p)
+	if c.ready("pods") {
+		if pods, err := c.pods.List(all); err == nil {
+			for _, p := range pods {
+				collectPod(ch, p)
+			}
 		}
 	}
-	if rss, err := c.replicaSets.List(all); err == nil {
-		for _, rs := range rss {
-			collectReplicaSet(ch, rs)
+	if c.ready("replicasets") {
+		if rss, err := c.replicaSets.List(all); err == nil {
+			for _, rs := range rss {
+				collectReplicaSet(ch, rs)
+			}
 		}
 	}
-	if jobs, err := c.jobs.List(all); err == nil {
-		for _, j := range jobs {
-			collectJob(ch, j)
+	if c.ready("jobs") {
+		if jobs, err := c.jobs.List(all); err == nil {
+			for _, j := range jobs {
+				collectJob(ch, j)
+			}
 		}
 	}
-	if ds, err := c.deployments.List(all); err == nil {
-		for _, d := range ds {
-			collectDeployment(ch, d)
+	if c.ready("deployments") {
+		if ds, err := c.deployments.List(all); err == nil {
+			for _, d := range ds {
+				collectDeployment(ch, d)
+			}
 		}
 	}
-	if ss, err := c.statefulSets.List(all); err == nil {
-		for _, s := range ss {
-			gauge(ch, statefulSetReplicas, replicas(s.Spec.Replicas), s.Namespace, s.Name)
-			gauge(ch, statefulSetReadyReplicas, float64(s.Status.ReadyReplicas), s.Namespace, s.Name)
+	if c.ready("statefulsets") {
+		if ss, err := c.statefulSets.List(all); err == nil {
+			for _, s := range ss {
+				gauge(ch, statefulSetReplicas, replicas(s.Spec.Replicas), s.Namespace, s.Name)
+				gauge(ch, statefulSetReadyReplicas, float64(s.Status.ReadyReplicas), s.Namespace, s.Name)
+			}
 		}
 	}
-	if ds, err := c.daemonSets.List(all); err == nil {
-		for _, d := range ds {
-			gauge(ch, daemonSetDesired, float64(d.Status.DesiredNumberScheduled), d.Namespace, d.Name)
-			gauge(ch, daemonSetReady, float64(d.Status.NumberReady), d.Namespace, d.Name)
+	if c.ready("daemonsets") {
+		if ds, err := c.daemonSets.List(all); err == nil {
+			for _, d := range ds {
+				gauge(ch, daemonSetDesired, float64(d.Status.DesiredNumberScheduled), d.Namespace, d.Name)
+				gauge(ch, daemonSetReady, float64(d.Status.NumberReady), d.Namespace, d.Name)
+			}
 		}
 	}
-	if hpas, err := c.hpas.List(all); err == nil {
-		for _, h := range hpas {
-			collectHPA(ch, h)
+	if c.ready("horizontalpodautoscalers") {
+		if hpas, err := c.hpas.List(all); err == nil {
+			for _, h := range hpas {
+				collectHPA(ch, h)
+			}
 		}
 	}
-	if nodes, err := c.nodes.List(all); err == nil {
-		for _, n := range nodes {
-			collectNode(ch, n)
+	if c.ready("nodes") {
+		if nodes, err := c.nodes.List(all); err == nil {
+			for _, n := range nodes {
+				collectNode(ch, n)
+			}
 		}
 	}
 }
@@ -218,8 +262,13 @@ func boolValue(b bool) float64 {
 // owners emits one series per owner reference, or one series with empty
 // owner labels, as kube-state-metrics v2 does for its *_owner series.
 func owners(ch chan<- prometheus.Metric, d *prometheus.Desc, refs []metav1.OwnerReference, lv ...string) {
+	emit := func(kind, name, controller string) {
+		vals := make([]string, 0, len(lv)+3)
+		vals = append(append(vals, lv...), kind, name, controller)
+		gauge(ch, d, 1, vals...)
+	}
 	if len(refs) == 0 {
-		gauge(ch, d, 1, append(lv, "", "", "")...)
+		emit("", "", "")
 		return
 	}
 	for _, o := range refs {
@@ -227,7 +276,7 @@ func owners(ch chan<- prometheus.Metric, d *prometheus.Desc, refs []metav1.Owner
 		if o.Controller != nil && *o.Controller {
 			controller = "true"
 		}
-		gauge(ch, d, 1, append(append([]string{}, lv...), o.Kind, o.Name, controller)...)
+		emit(o.Kind, o.Name, controller)
 	}
 }
 
@@ -269,7 +318,7 @@ func collectPod(ch chan<- prometheus.Metric, p *corev1.Pod) {
 		}
 	}
 	for _, cs := range p.Status.ContainerStatuses {
-		gauge(ch, containerRestarts, float64(cs.RestartCount), ns, name, uid, cs.Name)
+		ch <- prometheus.MustNewConstMetric(containerRestarts, prometheus.CounterValue, float64(cs.RestartCount), ns, name, uid, cs.Name)
 		if t := cs.LastTerminationState.Terminated; t != nil {
 			gauge(ch, containerLastTerminated, 1, ns, name, uid, cs.Name, t.Reason)
 		}
@@ -341,7 +390,7 @@ func resourceLabels(r corev1.ResourceName) (string, string) {
 	case r == corev1.ResourceCPU:
 		return name, "core"
 	case r == corev1.ResourceMemory, r == corev1.ResourceStorage, r == corev1.ResourceEphemeralStorage,
-		len(r) > len(corev1.ResourceHugePagesPrefix) && string(r[:len(corev1.ResourceHugePagesPrefix)]) == corev1.ResourceHugePagesPrefix:
+		strings.HasPrefix(string(r), corev1.ResourceHugePagesPrefix):
 		return name, "byte"
 	}
 	return name, "integer"

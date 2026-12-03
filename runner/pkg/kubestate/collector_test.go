@@ -1,10 +1,13 @@
 package kubestate
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
@@ -24,7 +27,7 @@ func ptr[T any](v T) *T { return &v }
 func gather(t *testing.T, objs ...runtime.Object) map[string]float64 {
 	t.Helper()
 	f := informers.NewSharedInformerFactory(fake.NewSimpleClientset(objs...), 0)
-	c := New(f)
+	c := New(f, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	f.Start(ctx.Done())
@@ -43,7 +46,11 @@ func gather(t *testing.T, objs ...runtime.Object) map[string]float64 {
 				lv = append(lv, l.GetName()+"="+l.GetValue())
 			}
 			sort.Strings(lv)
-			out[mf.GetName()+"{"+strings.Join(lv, ",")+"}"] = m.GetGauge().GetValue()
+			v := m.GetGauge().GetValue()
+			if m.Counter != nil {
+				v = m.GetCounter().GetValue()
+			}
+			out[mf.GetName()+"{"+strings.Join(lv, ",")+"}"] = v
 		}
 	}
 	return out
@@ -169,7 +176,7 @@ func TestOwnersAndWorkloads(t *testing.T) {
 
 func TestNothingBeforeSync(t *testing.T) {
 	f := informers.NewSharedInformerFactory(fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p"}}), 0)
-	c := New(f) // never started, so never synced
+	c := New(f, nil) // never started, so never synced
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(c)
 	mfs, err := reg.Gather()
@@ -178,5 +185,45 @@ func TestNothingBeforeSync(t *testing.T) {
 	}
 	if len(mfs) != 0 {
 		t.Errorf("gathered %d families before the cache synced", len(mfs))
+	}
+}
+
+func TestUnsyncedInformerBlanksOnlyItsFamilies(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "u"}}
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "h"}, Spec: autoscalingv2.HorizontalPodAutoscalerSpec{MaxReplicas: 3}}
+	f := informers.NewSharedInformerFactory(fake.NewSimpleClientset(pod, hpa), 0)
+	var logs bytes.Buffer
+	c := New(f, slog.New(slog.NewTextHandler(&logs, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.Start(ctx.Done())
+	f.WaitForCacheSync(ctx.Done())
+	// The HPA watch never synced (no autoscaling/v2, or forbidden), long ago.
+	c.synced["horizontalpodautoscalers"] = func() bool { return false }
+	c.started = time.Now().Add(-10 * time.Minute)
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	for range 2 {
+		mfs, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, mf := range mfs {
+			names[mf.GetName()] = true
+		}
+		if !names["kube_pod_info"] {
+			t.Error("pod series missing while only the HPA informer is unsynced")
+		}
+		if names["kube_horizontalpodautoscaler_spec_max_replicas"] {
+			t.Error("HPA series served from an unsynced informer")
+		}
+	}
+	if n := strings.Count(logs.String(), "informer has not synced"); n != 1 {
+		t.Errorf("logged %d warnings, want 1:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "resource=horizontalpodautoscalers") {
+		t.Errorf("warning does not name the resource:\n%s", logs.String())
 	}
 }

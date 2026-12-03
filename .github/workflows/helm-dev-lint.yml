@@ -459,7 +459,7 @@ jobs:
           assert ks["metrics_path"] == "/metrics/kube-state", ks
           assert {"source_labels": ["__meta_kubernetes_pod_label_app"], "regex": "nudgebee-agent-runner", "action": "keep"} in ks["relabel_configs"], ks
           assert {"source_labels": ["__meta_kubernetes_pod_ip"], "target_label": "__address__", "replacement": "$$1:5000"} in ks["relabel_configs"], ks
-          assert "metric_relabel_configs" not in ks, ks
+          assert {"target_label": "instance", "replacement": "nudgebee-agent-runner"} in ks["relabel_configs"], ks
           for name in ("kube_pod_container_resource_requests", "kube_pod_owner", "kube_node_status_allocatable"):
               assert kept(name), name
           runner = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
