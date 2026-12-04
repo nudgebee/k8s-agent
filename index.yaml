@@ -329,6 +329,48 @@ entries:
       charts.openshift.io/name: NudgeBee Agent
       charts.openshift.io/provider: NudgeBee
     apiVersion: v2
+    appVersion: 0.1.33-rc-17
+    created: "2026-12-04T07:34:43.561916383Z"
+    dependencies:
+    - condition: opentelemetry-collector.enabled
+      name: opentelemetry-collector
+      repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+      version: 0.171.1
+    description: NudgeBee Kubernetes agent — connects your cluster to the NudgeBee
+      backend for observability, cost, and incident automation.
+    digest: 3fe8e11bf83f627720856a3035a81cd34cd2c7f6196f475404043120b8c28a76
+    home: https://github.com/nudgebee/k8s-agent
+    icon: https://nudgebee-documents.s3.amazonaws.com/images/Nudgebee-logo.png
+    keywords:
+    - kubernetes
+    - observability
+    - opentelemetry
+    - monitoring
+    - clickhouse
+    - kubewatch
+    - sre
+    kubeVersion: '>=1.24.0-0'
+    maintainers:
+    - email: support@nudgebee.com
+      name: NudgeBee
+      url: https://nudgebee.com
+    name: nudgebee-agent
+    sources:
+    - https://github.com/nudgebee/k8s-agent
+    type: application
+    urls:
+    - https://github.com/nudgebee/k8s-agent/releases/download/nudgebee-agent-0.1.33-rc-17/nudgebee-agent-0.1.33-rc-17.tgz
+    version: 0.1.33-rc-17
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/links: |
+        - name: Documentation
+          url: https://docs.nudgebee.com/docs/installation/agent/installation/
+        - name: Source
+          url: https://github.com/nudgebee/k8s-agent
+      charts.openshift.io/name: NudgeBee Agent
+      charts.openshift.io/provider: NudgeBee
+    apiVersion: v2
     appVersion: 0.1.33-rc-16
     created: "2026-12-03T11:35:23.080468405Z"
     dependencies:
@@ -7615,4 +7657,4 @@ entries:
     urls:
     - https://nudgebee.github.io/k8s-agent/nudgebee-agent-0.0.0.tgz
     version: 0.0.0
-generated: "2026-12-03T11:35:23.081663082Z"
+generated: "2026-12-04T07:34:43.562908946Z"
