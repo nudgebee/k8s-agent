@@ -1428,7 +1428,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 					PrometheusConnected:        promConnected,
 					PrometheusConnectedError:   promErr,
 					NodeAgentCount:             queryNodeAgentCount(probeCtx, promClient, nodeAgentCountQuery(promBackend(promClient, chPromQL), cfg.TimeSeriesCluster), logger),
-					PrometheusRetentionTime:    telemetry.PrometheusRetention(probeCtx, promClient, logger),
+					PrometheusRetentionTime:    prometheusRetention(probeCtx, promClient, chPromQL, logger),
 					PrometheusAdditionalLabels: promExtraLabels,
 					TraceTable:                 traceTable,
 					JaegerEnabled:              jaegerEnabled,
@@ -1537,6 +1537,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			Kube:   kubeForRules,
 			Sink:   discoverySink,
 			Logger: logger,
+			SkipPromRules: func() bool {
+				return promBackend(promClient, chPromQL) == promBackendClickHouse
+			},
 		}
 		g.Go(func() error {
 			logger.Info("starting alert_rules collector", "interval", cfg.AlertRulesInterval)

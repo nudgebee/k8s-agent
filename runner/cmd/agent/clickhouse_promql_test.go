@@ -240,7 +240,7 @@ func TestClickHousePromQLClusterLabel(t *testing.T) {
 	if got, want := clickhousePromQLProbe("c1"), `count(container_net_tcp_bytes_sent_total{cluster="c1"})`; got != want {
 		t.Errorf("probe = %q; want %q", got, want)
 	}
-	if got, want := nodeAgentCountQuery(promBackendClickHouse, "c1"), `count by (instance) (container_net_tcp_bytes_sent_total{cluster="c1"})`; got != want {
+	if got, want := nodeAgentCountQuery(promBackendClickHouse, "c1"), `count by (instance) (node_resources_cpu_logical_cores{cluster="c1"})`; got != want {
 		t.Errorf("node-agent count = %q; want %q", got, want)
 	}
 	if got := nodeAgentCountQuery(promBackendPrometheus, "c1"); strings.Contains(got, "c1") {
@@ -360,4 +360,36 @@ func (s *safeBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// On the ClickHouse fallback the heartbeat does not ask for
+// /api/v1/status/flags, which ClickHouse does not serve; on a Prometheus it
+// still reads the retention.
+func TestPrometheusRetentionSkipsClickHouse(t *testing.T) {
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ch := &fakeClickHouse{body: func() (int, string) { return 404, "No matching endpoint" }}
+	c, chURL := newFallbackClient(t, ch)
+	c.SetURL(chURL)
+	if got := prometheusRetention(context.Background(), c, chURL, discard); got != "" {
+		t.Errorf("retention on clickhouse = %q; want empty", got)
+	}
+	if n := ch.calls(); n != 0 {
+		t.Errorf("requests to clickhouse = %d; want 0", n)
+	}
+
+	var flagsCalls atomic.Int32
+	prom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/status/flags" {
+			flagsCalls.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"status":"success","data":{"storage.tsdb.retention.time":"15d"}}`))
+	}))
+	defer prom.Close()
+	c.SetURL(prom.URL)
+	if got := prometheusRetention(context.Background(), c, chURL, discard); got != "15d" {
+		t.Errorf("retention on prometheus = %q; want 15d", got)
+	}
+	if n := flagsCalls.Load(); n != 1 {
+		t.Errorf("flags requests to prometheus = %d; want 1", n)
+	}
 }

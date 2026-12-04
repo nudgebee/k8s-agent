@@ -133,6 +133,30 @@ func TestAlertRulesCollector_PromUnavailable(t *testing.T) {
 	}
 }
 
+// SkipPromRules keeps the collector off /api/v1/rules (the ClickHouse
+// fallback has none): no request, and no envelope without CRD rules.
+func TestAlertRulesCollector_SkipPromRules(t *testing.T) {
+	cs := newCaptureSink(t)
+	var calls int
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = w.Write([]byte(promRulesOK))
+	}))
+	t.Cleanup(promSrv.Close)
+	prom := prometheus.New(promSrv.URL, nil)
+
+	c := &AlertRulesCollector{Prom: prom, Sink: cs.Sink, SkipPromRules: func() bool { return true }}
+	if err := c.Collect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Errorf("requests to prometheus = %d; want 0", calls)
+	}
+	if len(cs.posts) != 0 {
+		t.Fatalf("want 0 posts, got %d", len(cs.posts))
+	}
+}
+
 func TestAlertRulesCollector_RejectsMalformedPromResponse(t *testing.T) {
 	cs := newCaptureSink(t)
 	// Returns 200 but the shape is not the {status, data:{groups}} envelope.
