@@ -680,6 +680,14 @@ opentelemetry-collector:
       cpu: 250m
       memory: 512Mi
   mode: deployment
+  # Restarts the collector on every upgrade. The subchart's checksum/config
+  # covers only its own ConfigMap, not <release>-collector-timeseries (the
+  # second --config file below), so a change to that file alone left the
+  # collector running the old pipeline: new TimeSeries metrics were never
+  # written. The subchart renders this with tpl, where only .Release is shared
+  # with this chart, so the release revision stands in for a checksum.
+  podAnnotations:
+    nudgebee.io/release-revision: '{{ .Release.Revision }}'
   extraEnvs:
     - name: CLICKHOUSE_PASSWORD
       valueFrom:
