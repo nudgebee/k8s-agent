@@ -240,7 +240,7 @@ func TestClickHousePromQLClusterLabel(t *testing.T) {
 	if got, want := clickhousePromQLProbe("c1"), `count(container_net_tcp_bytes_sent_total{cluster="c1"})`; got != want {
 		t.Errorf("probe = %q; want %q", got, want)
 	}
-	if got, want := nodeAgentCountQuery(promBackendClickHouse, "c1"), `count by (instance) (container_net_tcp_bytes_sent_total{cluster="c1"})`; got != want {
+	if got, want := nodeAgentCountQuery(promBackendClickHouse, "c1"), `count by (instance) (node_resources_cpu_logical_cores{cluster="c1"})`; got != want {
 		t.Errorf("node-agent count = %q; want %q", got, want)
 	}
 	if got := nodeAgentCountQuery(promBackendPrometheus, "c1"); strings.Contains(got, "c1") {

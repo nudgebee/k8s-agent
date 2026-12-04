@@ -247,10 +247,13 @@ func prometheusRetention(ctx context.Context, c *prometheus.Client, chURL string
 // nodeAgentCountQuery returns one series per node agent on the given backend.
 // A Prometheus has the scrape-made `up` series; ClickHouse's TimeSeries table
 // does not, so there each node agent is one instance of its own metrics, of
-// this cluster when the data carries a cluster label.
+// this cluster when the data carries a cluster label. It counts
+// node_resources_cpu_logical_cores, one series per node agent: over the
+// per-connection TCP series a 26-node cluster's count took about 8s, past the
+// heartbeat's 5s limit, and every node agent showed as disconnected.
 func nodeAgentCountQuery(backend, cluster string) string {
 	if backend == promBackendClickHouse {
-		return `count by (instance) (container_net_tcp_bytes_sent_total` + clusterSelector(cluster) + `)`
+		return `count by (instance) (node_resources_cpu_logical_cores` + clusterSelector(cluster) + `)`
 	}
 	return `up{job=~"(.+/)?nudgebee(-.*)?-node-agent"}`
 }
