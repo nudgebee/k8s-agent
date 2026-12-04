@@ -14,6 +14,7 @@ import (
 	"github.com/nudgebee/nudgebee-agent/pkg/config"
 	"github.com/nudgebee/nudgebee-agent/pkg/observability/prometheus"
 	"github.com/nudgebee/nudgebee-agent/pkg/redact"
+	"github.com/nudgebee/nudgebee-agent/pkg/telemetry"
 )
 
 // Values of the health report's prometheusBackend.
@@ -231,6 +232,16 @@ func prometheusProxyURL(c *prometheus.Client, chURL string) func() string {
 		}
 		return c.URL()
 	}
+}
+
+// prometheusRetention is the Prometheus retention for the heartbeat, or ""
+// on the ClickHouse fallback: ClickHouse has no /api/v1/status/flags, and
+// asking it every heartbeat only fills its log with errors.
+func prometheusRetention(ctx context.Context, c *prometheus.Client, chURL string, logger *slog.Logger) string {
+	if promBackend(c, chURL) == promBackendClickHouse {
+		return ""
+	}
+	return telemetry.PrometheusRetention(ctx, c, logger)
 }
 
 // nodeAgentCountQuery returns one series per node agent on the given backend.
