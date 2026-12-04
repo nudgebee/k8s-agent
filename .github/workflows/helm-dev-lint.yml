@@ -448,7 +448,12 @@ jobs:
           assert got == {"__name__": "container_net_tcp_successful_connects_total", "container_id": "/k8s/ns1/pod-1/app"}, got
           got = apply({"__name__": "node_resources_cpu_usage_seconds_total", "mode": "user", "nb_node": "node-a"})
           assert got == {"__name__": "node_resources_cpu_usage_seconds_total", "mode": "user", "node": "node-a"}, got
-          for name in ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes", "node_resources_cpu_usage_seconds_total", "node_resources_memory_available_bytes", "container_net_tcp_successful_connects_total", "container_resources_cpu_throttled_seconds_total"):
+          # Log message counts keep their labels: the error counts select on
+          # container_id and level, the log patterns read pattern_hash and sample.
+          lm = {"__name__": "container_log_messages_total", "container_id": "/k8s/ns1/pod-1/app", "level": "error", "pattern_hash": "abc", "sample": "boom", "nb_node": "node-a"}
+          got = apply(lm)
+          assert got == {k: v for k, v in lm.items() if k != "nb_node"}, got
+          for name in ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes", "container_log_messages_total", "node_resources_cpu_usage_seconds_total", "node_resources_memory_available_bytes", "container_net_tcp_successful_connects_total", "container_resources_cpu_throttled_seconds_total"):
               assert kept(name), name
           for name in ("container_resources_memory_rss_bytes", "container_resources_cpu_usage_seconds_total", "node_resources_memory_cached_bytes"):
               assert not kept(name), name
