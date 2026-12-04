@@ -30,6 +30,10 @@ type Client struct {
 	Password string
 	Database string
 	HTTP     *http.Client
+
+	// slots holds one entry per query in flight when Config.MaxConcurrent is
+	// set; nil means no limit.
+	slots chan struct{}
 }
 
 // Config carries the env-derived settings.
@@ -40,6 +44,11 @@ type Config struct {
 	Password   string // CLICKHOUSE_PASSWORD
 	Database   string // CLICKHOUSE_DB (default "default")
 	SSLEnabled bool   // CLICKHOUSE_SSL_ENABLED
+	// MaxConcurrent is how many queries this client runs at once; the next one
+	// waits for a free slot until its context ends. Set it to the user's
+	// max_concurrent_queries_for_user, which ClickHouse enforces by refusing
+	// the query instead. 0 means no limit.
+	MaxConcurrent int
 }
 
 // New builds a Client from Config. Returns nil if Host is empty so callers
@@ -63,13 +72,17 @@ func New(cfg Config) *Client {
 	if db == "" {
 		db = "default"
 	}
-	return &Client{
+	c := &Client{
 		BaseURL:  fmt.Sprintf("%s://%s:%d", scheme, host, port),
 		User:     cfg.User,
 		Password: cfg.Password,
 		Database: db,
 		HTTP:     &http.Client{Timeout: 60 * time.Second},
 	}
+	if cfg.MaxConcurrent > 0 {
+		c.slots = make(chan struct{}, cfg.MaxConcurrent)
+	}
+	return c
 }
 
 // QueryResult mirrors the QueryResult wire shape. All four fields are
@@ -122,6 +135,15 @@ func (c *Client) Query(ctx context.Context, query string, values []any) (*QueryR
 	// text, is not a clause.
 	if !trailingFormat.MatchString(q) {
 		q += " FORMAT JSONCompact"
+	}
+
+	if c.slots != nil {
+		select {
+		case c.slots <- struct{}{}:
+			defer func() { <-c.slots }()
+		case <-ctx.Done():
+			return errResult(fmt.Sprintf("clickhouse: no free query slot (%d running): %v", cap(c.slots), ctx.Err())), nil
+		}
 	}
 
 	v := url.Values{}

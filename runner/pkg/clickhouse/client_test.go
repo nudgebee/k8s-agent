@@ -5,7 +5,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestQuery_HappyPath verifies that the HTTP body is the SQL string with
@@ -254,5 +257,75 @@ func TestQuery_ErrorsHideCredentials(t *testing.T) {
 				t.Errorf("host %q: error leaks %q: %s", host, secret, msg)
 			}
 		}
+	}
+}
+
+// With MaxConcurrent set, queries past it wait for a slot instead of reaching
+// ClickHouse, which would refuse them (TOO_MANY_SIMULTANEOUS_QUERIES); one that
+// can't get a slot before its context ends fails without reaching it.
+func TestQuery_MaxConcurrentQueues(t *testing.T) {
+	const limit, total = 2, 6
+	var inFlight, peak, served atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		served.Add(1)
+		<-release
+		_, _ = w.Write([]byte(`{"meta":[{"name":"x","type":"UInt8"}],"data":[[1]]}`))
+	}))
+	defer srv.Close()
+	c := New(Config{Host: strings.TrimPrefix(srv.URL, "http://"), MaxConcurrent: limit})
+
+	var wg sync.WaitGroup
+	errs := make(chan string, total)
+	for range total {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := c.Query(context.Background(), "SELECT 1", nil)
+			switch {
+			case err != nil:
+				errs <- err.Error()
+			case res.Error != nil:
+				errs <- *res.Error
+			}
+		}()
+	}
+	// Only `limit` reach the server while the first ones are held.
+	deadline := time.Now().Add(2 * time.Second)
+	for served.Load() < limit && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := served.Load(); got != limit {
+		t.Fatalf("%d queries reached the server while %d were running; want %d", got, limit, limit)
+	}
+
+	// A query whose context ends while it waits fails without reaching it.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	res, err := c.Query(ctx, "SELECT 1", nil)
+	if err != nil || res.Error == nil || !strings.Contains(*res.Error, "no free query slot") {
+		t.Fatalf("query that timed out waiting: res=%+v err=%v; want a no-free-slot error", res, err)
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Errorf("queued query failed: %s", e)
+	}
+	if got := served.Load(); got != total {
+		t.Errorf("server saw %d queries; want %d", got, total)
+	}
+	if got := peak.Load(); got > limit {
+		t.Errorf("peak %d queries at once; want at most %d", got, limit)
 	}
 }
