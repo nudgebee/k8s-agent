@@ -11,16 +11,23 @@ here would otherwise have.
 The per-user memory and concurrency caps are rendered only when set, so a
 release upgraded with --reuse-values from before them keeps running uncapped
 rather than getting a 0 (unlimited) cap with an unsatisfiable constraint.
-Changed limits apply after the ClickHouse pod restarts.
+Limits that contradict each other are adjusted, not refused, so a release that
+set only one of them still upgrades when a default lands on the wrong side of it:
+- the per-user memory cap is never below the per-query cap. A release that
+  raised maxMemoryUsage would otherwise have its queries stopped at the
+  per-user default;
+- the spill threshold is half the per-query cap when it is not below that cap,
+  where a GROUP BY fails at the cap before it spills.
+ClickHouse reloads this file when it changes, a few seconds after the kubelet
+updates the mounted ConfigMap, so changed limits need no restart.
 */}}
 {{- if include "nudgebee-agent.clickhouseReader" . }}
 {{- $r := .Values.clickhouse.reader }}
-{{- if and $r.maxMemoryUsageForUser (gt (int64 $r.maxMemoryUsage) (int64 $r.maxMemoryUsageForUser)) }}
-{{- fail (printf "clickhouse.reader.maxMemoryUsage (%d) must not exceed clickhouse.reader.maxMemoryUsageForUser (%d)" (int64 $r.maxMemoryUsage) (int64 $r.maxMemoryUsageForUser)) }}
-{{- end }}
-{{- if ge (int64 $r.maxBytesBeforeSpill) (int64 $r.maxMemoryUsage) }}
-{{- fail (printf "clickhouse.reader.maxBytesBeforeSpill (%d) must be below clickhouse.reader.maxMemoryUsage (%d), or a sort or GROUP BY fails at the cap before it spills" (int64 $r.maxBytesBeforeSpill) (int64 $r.maxMemoryUsage)) }}
-{{- end }}
+{{- $maxMemory := int64 $r.maxMemoryUsage }}
+{{- $maxMemoryForUser := int64 0 }}
+{{- if $r.maxMemoryUsageForUser }}{{ $maxMemoryForUser = max (int64 $r.maxMemoryUsageForUser) $maxMemory }}{{ end }}
+{{- $spill := int64 $r.maxBytesBeforeSpill }}
+{{- if and $maxMemory (ge $spill $maxMemory) }}{{ $spill = div $maxMemory 2 }}{{ end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -38,24 +45,24 @@ data:
           <output_format_json_quote_64bit_integers>1</output_format_json_quote_64bit_integers>
           <max_execution_time>{{ int64 $r.maxExecutionTime }}</max_execution_time>
           <max_rows_to_read>{{ int64 $r.maxRowsToRead }}</max_rows_to_read>
-          <max_memory_usage>{{ int64 $r.maxMemoryUsage }}</max_memory_usage>
-          {{- if $r.maxMemoryUsageForUser }}
-          <max_memory_usage_for_user>{{ int64 $r.maxMemoryUsageForUser }}</max_memory_usage_for_user>
+          <max_memory_usage>{{ $maxMemory }}</max_memory_usage>
+          {{- if $maxMemoryForUser }}
+          <max_memory_usage_for_user>{{ $maxMemoryForUser }}</max_memory_usage_for_user>
           {{- end }}
           {{- if $r.maxConcurrentQueries }}
           <max_concurrent_queries_for_user>{{ int64 $r.maxConcurrentQueries }}</max_concurrent_queries_for_user>
           {{- end }}
-          <max_bytes_before_external_sort>{{ int64 $r.maxBytesBeforeSpill }}</max_bytes_before_external_sort>
-          <max_bytes_before_external_group_by>{{ int64 $r.maxBytesBeforeSpill }}</max_bytes_before_external_group_by>
+          <max_bytes_before_external_sort>{{ $spill }}</max_bytes_before_external_sort>
+          <max_bytes_before_external_group_by>{{ $spill }}</max_bytes_before_external_group_by>
           <!-- Stop a query whose caller has gone (the runner timed out), so it
                doesn't keep holding one of the user's concurrent query slots. -->
           <cancel_http_readonly_queries_on_client_close>1</cancel_http_readonly_queries_on_client_close>
           <constraints>
             <max_execution_time><min>1</min><max>{{ int64 $r.maxExecutionTimeCeiling }}</max></max_execution_time>
             <max_rows_to_read><min>1</min><max>{{ int64 $r.maxRowsToRead }}</max></max_rows_to_read>
-            <max_memory_usage><min>1</min><max>{{ int64 $r.maxMemoryUsage }}</max></max_memory_usage>
-            {{- if $r.maxMemoryUsageForUser }}
-            <max_memory_usage_for_user><min>1</min><max>{{ int64 $r.maxMemoryUsageForUser }}</max></max_memory_usage_for_user>
+            <max_memory_usage><min>1</min><max>{{ $maxMemory }}</max></max_memory_usage>
+            {{- if $maxMemoryForUser }}
+            <max_memory_usage_for_user><min>1</min><max>{{ $maxMemoryForUser }}</max></max_memory_usage_for_user>
             {{- end }}
             {{- if $r.maxConcurrentQueries }}
             <max_concurrent_queries_for_user><min>1</min><max>{{ int64 $r.maxConcurrentQueries }}</max></max_concurrent_queries_for_user>

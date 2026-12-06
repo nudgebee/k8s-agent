@@ -324,7 +324,7 @@ type Config struct {
 
 	// ClickHouseReaderUser is a read-only ClickHouse user with query limits, which
 	// the chart creates in the bundled ClickHouse with the admin's password.
-	// query_data and the logs table check use it; schema changes keep
+	// query_data uses it; schema changes and the logs table check keep
 	// ClickHouseUser. Empty: everything uses ClickHouseUser.
 	ClickHouseReaderUser string
 	// ClickHouseReaderMaxConcurrentQueries is the reader user's

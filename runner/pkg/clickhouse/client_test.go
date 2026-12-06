@@ -308,12 +308,13 @@ func TestQuery_MaxConcurrentQueues(t *testing.T) {
 		t.Fatalf("%d queries reached the server while %d were running; want %d", got, limit, limit)
 	}
 
-	// A query whose context ends while it waits fails without reaching it.
+	// A query whose context ends while it waits fails without reaching it. The
+	// message gives the limit as the slots in use, not as queries running.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	res, err := c.Query(ctx, "SELECT 1", nil)
-	if err != nil || res.Error == nil || !strings.Contains(*res.Error, "no free query slot") {
-		t.Fatalf("query that timed out waiting: res=%+v err=%v; want a no-free-slot error", res, err)
+	if err != nil || res.Error == nil || !strings.Contains(*res.Error, "no free query slot (all 2 in use)") {
+		t.Fatalf("query that timed out waiting: res=%+v err=%v; want a no-free-slot error naming the 2 slots", res, err)
 	}
 
 	close(release)
@@ -327,5 +328,74 @@ func TestQuery_MaxConcurrentQueues(t *testing.T) {
 	}
 	if got := peak.Load(); got > limit {
 		t.Errorf("peak %d queries at once; want at most %d", got, limit)
+	}
+}
+
+// MaxQueueWait ends the wait for a slot before the caller's context does, so a
+// queue that isn't moving doesn't hold the caller for its whole timeout.
+func TestQuery_MaxQueueWait(t *testing.T) {
+	var served atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		served.Add(1)
+		<-release
+		_, _ = w.Write([]byte(`{"meta":[{"name":"x","type":"UInt8"}],"data":[[1]]}`))
+	}))
+	defer srv.Close()
+	c := New(Config{Host: strings.TrimPrefix(srv.URL, "http://"), MaxConcurrent: 1, MaxQueueWait: 30 * time.Millisecond})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = c.Query(context.Background(), "SELECT 1", nil)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for served.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// The context has 10s left; the wait ends after MaxQueueWait.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	res, err := c.Query(ctx, "SELECT 1", nil)
+	if err != nil || res.Error == nil || !strings.Contains(*res.Error, "no free query slot (all 1 in use) after waiting 30ms") {
+		t.Fatalf("query past MaxQueueWait: res=%+v err=%v; want a no-free-slot error after 30ms", res, err)
+	}
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Errorf("waited %s for a slot; want about MaxQueueWait (30ms), not the context's 10s", waited)
+	}
+
+	close(release)
+	<-done
+	if got := served.Load(); got != 1 {
+		t.Errorf("server saw %d queries; want 1: the one that gave up never reaches it", got)
+	}
+}
+
+// A query whose context has already ended takes no slot, even when one is
+// free: a select between a free slot and an ended context picks either.
+func TestQuery_EndedContextTakesNoSlot(t *testing.T) {
+	var served atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		served.Add(1)
+		_, _ = w.Write([]byte(`{"meta":[{"name":"x","type":"UInt8"}],"data":[[1]]}`))
+	}))
+	defer srv.Close()
+	c := New(Config{Host: strings.TrimPrefix(srv.URL, "http://"), MaxConcurrent: 1})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 200 {
+		res, err := c.Query(ctx, "SELECT 1", nil)
+		if err != nil || res.Error == nil || !strings.Contains(*res.Error, "query not started") {
+			t.Fatalf("query with an ended context: res=%+v err=%v; want a not-started error", res, err)
+		}
+	}
+	if got := len(c.slots); got != 0 {
+		t.Errorf("ended requests hold %d slot(s)", got)
+	}
+	if got := served.Load(); got != 0 {
+		t.Errorf("server saw %d queries from ended requests; want 0", got)
 	}
 }

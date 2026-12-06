@@ -970,9 +970,9 @@ clickhouse:
   # runner holds that one anyway); schema changes and the collector's inserts
   # keep the admin user. Defined in templates/clickhouse-reader-users.yaml and
   # mounted into ClickHouse's users.d by the StatefulSet. Set enabled: false to
-  # drop it; query_data then uses the admin user. Changed limits apply after the
-  # ClickHouse pod restarts, and helm upgrade doesn't restart it: run
-  # kubectl rollout restart statefulset/<release>-clickhouse-shard0.
+  # drop it; query_data then uses the admin user. Changed limits need no
+  # restart: ClickHouse reloads the file a few seconds after the kubelet updates
+  # the mounted ConfigMap, which can take a minute or two after helm upgrade.
   reader:
     enabled: true
     maxExecutionTime: 60        # seconds, when a query sets none
@@ -984,19 +984,23 @@ clickhouse:
     # above what is left never acts: the server limit fails the searches first.
     # Raise both caps together with the pod's limit.
     #
-    # Bytes per query. Must not exceed maxMemoryUsageForUser (the chart refuses
-    # it), so one wide query leaves room for the small ones (traces, pickers)
-    # running next to it.
+    # Bytes per query. Kept below maxMemoryUsageForUser so one wide query leaves
+    # room for the small ones (traces, pickers) running next to it.
     maxMemoryUsage: 700000000
-    # Bytes for all of this user's queries running at once.
+    # Bytes for all of this user's queries running at once. Never below
+    # maxMemoryUsage: when that is set higher, the chart uses it for this cap
+    # too, so raising maxMemoryUsage alone keeps working.
     maxMemoryUsageForUser: 1000000000
     # Queries this user runs at once. The runner runs this many and queues the
-    # rest until their action times out, so a burst of log queries gets slower
-    # rather than refused; ClickHouse refuses any past it
-    # (TOO_MANY_SIMULTANEOUS_QUERIES). The runner reads it at start.
+    # rest for up to 60s, so a burst of log queries gets slower rather than
+    # refused; ClickHouse refuses any past it (TOO_MANY_SIMULTANEOUS_QUERIES).
+    # That holds for the number of queries, not their memory: queries that
+    # together pass maxMemoryUsageForUser still fail with MEMORY_LIMIT_EXCEEDED.
+    # The runner reads it at start.
     maxConcurrentQueries: 8
-    # A sort or GROUP BY past this many bytes spills to disk. Must be below
-    # maxMemoryUsage (the chart refuses it). Spilling bounds the sort and the
+    # A sort or GROUP BY past this many bytes spills to disk. At or above
+    # maxMemoryUsage it could never act, so the chart then uses half of
+    # maxMemoryUsage. Spilling bounds the sort and the
     # aggregation, not the merge of a GROUP BY's spilled parts: a GROUP BY with
     # large per-key state (groupArray or uniqExact over tens of millions of
     # keys) can still fail at maxMemoryUsage, and lowering this doesn't help,

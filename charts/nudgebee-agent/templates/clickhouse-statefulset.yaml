@@ -52,7 +52,9 @@ spec:
   {{- /* Nothing in the pod template may depend on the chart version, or every
          chart release restarts ClickHouse. So the checksum covers only the
          ConfigMaps' names and data (their labels carry helm.sh/chart), and the
-         pod labels leave out helm.sh/chart. */}}
+         pod labels leave out helm.sh/chart. The reader's users file
+         (clickhouse-reader-users.yaml) is left out: ClickHouse reloads users.d
+         when it changes, so a changed reader limit needs no restart. */}}
   {{- $configData := list }}
   {{- range (splitList "\n---" (include (print $.Template.BasePath "/clickhouse-configmap.yaml") .)) }}
   {{- $doc := fromYaml . }}
