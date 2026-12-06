@@ -1036,10 +1036,23 @@ No Secrets, no write verbs. Emitted as list items indented two spaces.
       - list
       - watch
 
+  # cert-manager issuance chain, read-only: Certificate -> CertificateRequest
+  # -> Order -> Challenge. Shows why a certificate is stuck and for how long.
   - apiGroups:
       - cert-manager.io
     resources:
       - certificates
+      - certificaterequests
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - acme.cert-manager.io
+    resources:
+      - orders
+      - challenges
     verbs:
       - get
       - list
