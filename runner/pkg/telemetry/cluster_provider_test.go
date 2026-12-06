@@ -62,17 +62,31 @@ func startIMDSMock(t *testing.T, accountID string, tokenStatus, docStatus int) {
 	})
 	srv := httptest.NewServer(mux)
 
-	origToken, origDoc := imdsTokenURL, imdsDocumentURL
+	// No tag handler: the tags path 404s, as on a node without instance
+	// metadata tags.
+	origToken, origDoc, origTags := imdsTokenURL, imdsDocumentURL, imdsTagsURL
 	imdsTokenURL = srv.URL + "/token"
 	imdsDocumentURL = srv.URL + "/document"
+	imdsTagsURL = srv.URL + "/tags/"
 	t.Cleanup(func() {
 		srv.Close()
 		imdsTokenURL = origToken
 		imdsDocumentURL = origDoc
+		imdsTagsURL = origTags
 	})
 }
 
+// noGCEMetadata points the GKE cluster-name read at a closed port, so tests
+// never reach a real metadata server.
+func noGCEMetadata(t *testing.T) {
+	t.Helper()
+	orig := gceClusterNameURL
+	gceClusterNameURL = "http://127.0.0.1:1/cluster-name"
+	t.Cleanup(func() { gceClusterNameURL = orig })
+}
+
 func TestDetectProvider(t *testing.T) {
+	noGCEMetadata(t)
 	type imdsCfg struct {
 		account     string
 		tokenStatus int // 0 → success
@@ -321,6 +335,86 @@ func TestIMDSAccountID_FailureModes(t *testing.T) {
 		})
 		if got := imdsAccountID(context.Background()); got != "42" {
 			t.Errorf("imdsAccountID = %q; want 42", got)
+		}
+	})
+}
+
+// The provider's own cluster name: GKE from the node's metadata, EKS from the
+// eksctl label or the EKS instance tag through IMDS, nothing on AKS.
+func TestProviderClusterName(t *testing.T) {
+	gke := []corev1.Node{node("gke-pool-1", "gce://my-project/us-central1-a/gke-pool-1", "v1.30.1-gke.1", nil)}
+	eks := func(labels map[string]string) []corev1.Node {
+		return []corev1.Node{node("ip-10-0-1-2", "aws:///us-east-1a/i-abc", "v1.30.1-eks-1", labels)}
+	}
+
+	t.Run("GKE reads the cluster-name attribute with the metadata header", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Metadata-Flavor") != "Google" {
+				http.Error(w, "missing header", http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte("prod-gke\n"))
+		}))
+		t.Cleanup(srv.Close)
+		orig := gceClusterNameURL
+		gceClusterNameURL = srv.URL
+		t.Cleanup(func() { gceClusterNameURL = orig })
+		if got := providerClusterName(context.Background(), gke); got != "prod-gke" {
+			t.Errorf("got %q, want prod-gke", got)
+		}
+	})
+
+	t.Run("GKE metadata unreachable", func(t *testing.T) {
+		noGCEMetadata(t)
+		if got := providerClusterName(context.Background(), gke); got != "" {
+			t.Errorf("got %q, want empty", got)
+		}
+	})
+
+	t.Run("EKS eksctl label wins without calling IMDS", func(t *testing.T) {
+		orig := imdsTokenURL
+		imdsTokenURL = "http://127.0.0.1:1/token"
+		t.Cleanup(func() { imdsTokenURL = orig })
+		if got := providerClusterName(context.Background(), eks(map[string]string{"alpha.eksctl.io/cluster-name": "prod-eks"})); got != "prod-eks" {
+			t.Errorf("got %q, want prod-eks", got)
+		}
+	})
+
+	for _, key := range []string{"aws:eks:cluster-name", "eks:cluster-name"} {
+		t.Run("EKS instance tag "+key, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("tok")) })
+			mux.HandleFunc("/tags/"+key, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-aws-ec2-metadata-token") != "tok" {
+					http.Error(w, "no token", http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte("prod-eks"))
+			})
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+			origToken, origTags := imdsTokenURL, imdsTagsURL
+			imdsTokenURL, imdsTagsURL = srv.URL+"/token", srv.URL+"/tags/"
+			t.Cleanup(func() { imdsTokenURL, imdsTagsURL = origToken, origTags })
+			if got := providerClusterName(context.Background(), eks(nil)); got != "prod-eks" {
+				t.Errorf("got %q, want prod-eks", got)
+			}
+		})
+	}
+
+	t.Run("EKS without instance metadata tags", func(t *testing.T) {
+		startIMDSMock(t, "123456789012", 0, 0)
+		if got := providerClusterName(context.Background(), eks(nil)); got != "" {
+			t.Errorf("got %q, want empty", got)
+		}
+	})
+
+	t.Run("AKS has no cluster name source", func(t *testing.T) {
+		aks := []corev1.Node{node("aks-pool-1",
+			"azure:///subscriptions/SUB/resourceGroups/MC_rg_c_eastus/providers/Microsoft.Compute/virtualMachineScaleSets/v/virtualMachines/0",
+			"v1.30.1", nil)}
+		if got := providerClusterName(context.Background(), aks); got != "" {
+			t.Errorf("got %q, want empty", got)
 		}
 	})
 }

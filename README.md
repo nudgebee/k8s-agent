@@ -149,9 +149,18 @@ Before you upgrade:
   a private mirror, mirror that image first and point `clickhouse.image` at it,
   or the upgrade stops at the pre-upgrade hook. Mirror the collector image,
   `ghcr.io/nudgebee/opentelemetry-collector-contrib:0.164.0-nb2`, as well and
-  point `opentelemetry-collector.image` at it. The chart recognises a Bitnami
-  image only by `bitnami` in the repository or `-debian-` in the tag, so a
-  mirrored Bitnami image under another name is not caught when rendering.
+  point `opentelemetry-collector.image` at it. The collector waits for
+  ClickHouse in an init container that uses
+  `registry.access.redhat.com/ubi9/ubi-micro:9.9-1794478307`: mirror it too and
+  set `global.clickhouseWaitImage` to it, or the collector never starts. The
+  collector pod takes pull secrets only from
+  `opentelemetry-collector.imagePullSecrets`, not `global.imagePullSecrets`, so
+  set them there if your mirror needs credentials. `helm test` pulls
+  `tests.image` (`registry.access.redhat.com/ubi9/ubi-minimal:9.8-1794186349`);
+  mirror it and point `tests.image` at it if you run `helm test`. The chart
+  recognises a Bitnami image only by `bitnami` in the repository or `-debian-`
+  in the tag, so a mirrored Bitnami image under another name is not caught when
+  rendering.
 - **One restart.** The upgrade restarts the ClickHouse pod once. The startup
   probe gives it up to 5 minutes to load the volume. Later chart releases do
   not restart it unless its image or configuration changes.

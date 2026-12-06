@@ -407,6 +407,10 @@ jobs:
               assert users is None or not any("enable_time_series_aggregate_functions" in v for v in users["data"].values()), "preview setting rendered"
               assert job is None and role is None, "Job or RoleBinding rendered"
               assert col is None or ts == {}, ts
+              for d in docs:
+                  if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner":
+                      names = [e["name"] for e in d["spec"]["template"]["spec"]["containers"][0].get("env", [])]
+                      assert "KUBE_STATE_METRICS_ENABLED" not in names, "runner serves kube-state series with no pipeline"
               sys.exit(0)
           xml = ch["data"]["20_timeseries.xml"]
           for want in ("<url_prefix>/prometheus/api/v1</url_prefix>", "<type>prometheus_api_v1</type>", "<table>node_agent_ts</table>", "<defaults/>"):
@@ -422,6 +426,72 @@ jobs:
           assert exp["headers"]["X-ClickHouse-User"] == "default", exp
           p = ts["service"]["pipelines"]["metrics/node_agent_ts"]
           assert p["processors"][0] == "memory_limiter", p
+          # The DNS latency buckets are dropped at scrape (nothing reads them,
+          # and they were most of the table); _sum and _count stay.
+          relabel = ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"][0]["metric_relabel_configs"]
+          assert {"source_labels": ["__name__"], "regex": "container_dns_requests_duration_seconds_total_bucket", "action": "drop"} in relabel, relabel
+          # Run the rules on sample series, with Prometheus relabel semantics
+          # (anchored regex, ";" separator, empty value deletes the label).
+          # The collector unescapes $$ to $ before Prometheus reads the rules.
+          import re
+          def apply(labels):
+              labels = dict(labels)
+              for r in relabel:
+                  rx = re.compile("(?:" + r.get("regex", "(.*)") + ")$")
+                  action = r.get("action", "replace")
+                  if action == "labeldrop":
+                      labels = {k: v for k, v in labels.items() if not rx.match(k)}
+                      continue
+                  m = rx.match(";".join(labels.get(s, "") for s in r.get("source_labels", [])))
+                  if action == "drop":
+                      if m:
+                          return None
+                      continue
+                  if m:
+                      v = re.sub(r"\$(\d)", r"\\\1", r.get("replacement", "$1").replace("$$", "$"))
+                      labels[r["target_label"]] = m.expand(v)
+                      if not labels[r["target_label"]]:
+                          del labels[r["target_label"]]
+              return labels
+          keep = re.findall(r"IsMatch\(name, \"([^\"]+)\"\)", ts["processors"]["filter/node_agent_ts"]["metrics"]["metric"][0])
+          assert len(keep) == 3, keep
+          def kept(name):
+              return any(re.search(p, name) for p in keep)
+          got = apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/app", "nb_node": "node-a"})
+          assert got == {"__name__": "container_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/app", "namespace": "ns1", "pod": "pod-1", "container": "app", "node": "node-a"}, got
+          got = apply({"__name__": "container_resources_memory_working_set_bytes", "container_id": "/k8s-cronjob/ns1/nightly/job", "nb_node": "node-a"})
+          assert got == {"__name__": "container_memory_working_set_bytes", "container_id": "/k8s-cronjob/ns1/nightly/job", "namespace": "ns1", "cronjob": "nightly", "container": "job", "node": "node-a"}, got
+          assert apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/sandbox", "nb_node": "node-a"}) is None
+          got = apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/system.slice/kubelet.service", "nb_node": "node-a"})
+          assert got["__name__"] == "container_resources_cpu_usage_seconds_total" and not kept(got["__name__"]), got
+          got = apply({"__name__": "container_net_tcp_successful_connects_total", "container_id": "/k8s/ns1/pod-1/app", "nb_node": "node-a"})
+          assert got == {"__name__": "container_net_tcp_successful_connects_total", "container_id": "/k8s/ns1/pod-1/app"}, got
+          got = apply({"__name__": "node_resources_cpu_usage_seconds_total", "mode": "user", "nb_node": "node-a"})
+          assert got == {"__name__": "node_resources_cpu_usage_seconds_total", "mode": "user", "node": "node-a"}, got
+          # Log message counts keep their labels: the error counts select on
+          # container_id and level, the log patterns read pattern_hash and sample.
+          lm = {"__name__": "container_log_messages_total", "container_id": "/k8s/ns1/pod-1/app", "level": "error", "pattern_hash": "abc", "sample": "boom", "nb_node": "node-a"}
+          got = apply(lm)
+          assert got == {k: v for k, v in lm.items() if k != "nb_node"}, got
+          for name in ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes", "container_log_messages_total", "node_resources_cpu_usage_seconds_total", "node_resources_memory_available_bytes", "container_net_tcp_successful_connects_total", "container_resources_cpu_throttled_seconds_total"):
+              assert kept(name), name
+          for name in ("container_resources_memory_rss_bytes", "container_resources_cpu_usage_seconds_total", "node_resources_memory_cached_bytes"):
+              assert not kept(name), name
+          # The kube-state-metrics series the runner serves: a job of their own, on a
+          # path a customer Prometheus does not scrape, and the runner
+          # serves them only while the pipeline does.
+          ks = next(c for c in ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"] if c["job_name"] == "nudgebee-runner-kube-state")
+          assert ks["metrics_path"] == "/metrics/kube-state", ks
+          assert {"source_labels": ["__meta_kubernetes_pod_label_app"], "regex": "nudgebee-agent-runner", "action": "keep"} in ks["relabel_configs"], ks
+          assert {"source_labels": ["__meta_kubernetes_pod_ip"], "target_label": "__address__", "replacement": "$$1:5000"} in ks["relabel_configs"], ks
+          assert {"target_label": "instance", "replacement": "nudgebee-agent-runner"} in ks["relabel_configs"], ks
+          for name in ("kube_pod_container_resource_requests", "kube_pod_owner", "kube_node_status_allocatable"):
+              assert kept(name), name
+          runner = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
+          env = {e["name"]: e.get("value") for e in runner["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert env.get("KUBE_STATE_METRICS_ENABLED") == "true", env.get("KUBE_STATE_METRICS_ENABLED")
+          kd = ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"][0]["relabel_configs"]
+          assert {"source_labels": ["__meta_kubernetes_pod_node_name"], "target_label": "nb_node"} in kd, kd
           dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
           c = dep["spec"]["template"]["spec"]["containers"][0]
           assert "--config=/conf/nudgebee/timeseries.yaml" in c["args"], c["args"]
@@ -477,22 +547,34 @@ jobs:
       # The collector exits when its clickhouse exporters cannot create their
       # tables, so it crash-looped whenever it started before ClickHouse. Its
       # wait-for-clickhouse init container holds it back, and must get the
-      # exporter's endpoint, including one an operator overrides.
+      # exporter's endpoint, including one an operator overrides, and the image
+      # of global.clickhouseWaitImage, so that a mirror needs only that value.
       - name: Assert the collector waits for ClickHouse
         run: |
-          endpoint() {
-            helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "$@" | python3 -c '
+          wait_container() {
+            helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "${@:2}" | python3 -c '
           import sys, yaml
           docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
           dep = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-opentelemetry-collector")
           init = [c for c in dep["spec"]["template"]["spec"].get("initContainers") or [] if c["name"] == "wait-for-clickhouse"]
           assert len(init) == 1, "no wait-for-clickhouse init container"
-          print(next(e["value"] for e in init[0]["env"] if e["name"] == "CLICKHOUSE_ENDPOINT"))'
+          if sys.argv[1] == "image":
+              print(init[0]["image"])
+          else:
+              print(next(e["value"] for e in init[0]["env"] if e["name"] == "CLICKHOUSE_ENDPOINT"))' "$1"
           }
           fail() { echo "$*"; exit 1; }
-          case "$(endpoint)" in tcp://nudgebee-agent-clickhouse:9000\?*) ;; *) fail "default: endpoint not filled in";; esac
-          [ "$(endpoint --set 'opentelemetry-collector.config.exporters.clickhouse.endpoint=tcp://ch.example.com:9440')" = "tcp://ch.example.com:9440" ] \
+          case "$(wait_container endpoint)" in tcp://nudgebee-agent-clickhouse:9000\?*) ;; *) fail "default: endpoint not filled in";; esac
+          [ "$(wait_container endpoint --set 'opentelemetry-collector.config.exporters.clickhouse.endpoint=tcp://ch.example.com:9440')" = "tcp://ch.example.com:9440" ] \
             || fail "overridden endpoint not used"
+          default_image="$(yq '.global.clickhouseWaitImage' charts/nudgebee-agent/values.yaml)"
+          [ -n "$default_image" ] && [ "$(wait_container image)" = "$default_image" ] \
+            || fail "default: image is not global.clickhouseWaitImage"
+          [ "$(wait_container image --set global.clickhouseWaitImage=mirror.example.com/ubi9/ubi-micro:9.9)" = "mirror.example.com/ubi9/ubi-micro:9.9" ] \
+            || fail "overridden image not used"
+          if helm template nudgebee-agent charts/nudgebee-agent --set global.clickhouseWaitImage= >/dev/null 2>&1; then
+            fail "empty global.clickhouseWaitImage rendered"
+          fi
           echo 'ok: collector waits for ClickHouse'
 
       # logs.collection is the one switch for where container logs go. node-agent

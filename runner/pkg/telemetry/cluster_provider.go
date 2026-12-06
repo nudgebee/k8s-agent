@@ -43,6 +43,10 @@ type ProviderInfo struct {
 	Zone          string
 	ProjectID     string
 	ResourceGroup string
+	// ClusterName is the cluster's own name at the provider (GKE, EKS), which
+	// can differ from the name chosen at install (CLUSTER_NAME). The backend
+	// links the cluster to its managed cluster by it. "" when unknown.
+	ClusterName string
 }
 
 // Cluster-provider type names (string-equivalent of the ClusterProviderType enum).
@@ -90,6 +94,14 @@ var (
 	imdsTokenURL    = "http://169.254.169.254/latest/api/token"
 	imdsDocumentURL = "http://169.254.169.254/latest/dynamic/instance-identity/document"
 	imdsTimeout     = 2 * time.Second
+
+	// imdsTagsURL lists the instance's tags; IMDS serves it only when the
+	// instance (its node group's launch template) enables instance metadata tags.
+	imdsTagsURL = "http://169.254.169.254/latest/meta-data/tags/instance/"
+
+	// gceClusterNameURL is the attribute GKE sets on every node VM. The Workload
+	// Identity metadata server serves it too.
+	gceClusterNameURL = "http://metadata.google.internal/computeMetadata/v1/instance/attributes/cluster-name"
 )
 
 var azureProviderIDRE = regexp.MustCompile(`(?i)/subscriptions/([^/]+)/resourceGroups/([^/]+)/`)
@@ -115,6 +127,7 @@ func DetectProvider(ctx context.Context, cs kubernetes.Interface, logger *slog.L
 	}
 	info := ProviderInfo{Provider: findClusterProvider(nodes)}
 	info.Region, info.Zone, info.AccountNumber, info.ProjectID, info.ResourceGroup = parseProviderMetadata(ctx, nodes)
+	info.ClusterName = providerClusterName(ctx, nodes)
 	return info
 }
 
@@ -214,30 +227,97 @@ func parseProviderMetadata(ctx context.Context, nodes []corev1.Node) (region, zo
 	return
 }
 
+// providerClusterName returns the cluster's own name at the cloud provider,
+// or "" when this cloud offers no way to read it from inside the cluster:
+//   - GKE: the cluster-name attribute in the node's metadata;
+//   - EKS: the eksctl node label, else the aws:eks:cluster-name tag (legacy
+//     eks:cluster-name) that EKS puts on node instances, read through IMDS;
+//   - AKS tags its nodes with no cluster name. The backend matches the node
+//     resource group (ResourceGroup) to the AKS cluster instead.
+func providerClusterName(ctx context.Context, nodes []corev1.Node) string {
+	if len(nodes) == 0 {
+		return ""
+	}
+	pid := nodes[0].Spec.ProviderID
+	switch {
+	case strings.HasPrefix(pid, "gce://"):
+		return gceClusterName(ctx)
+	case strings.HasPrefix(pid, "aws://"):
+		if name := nodes[0].Labels["alpha.eksctl.io/cluster-name"]; name != "" {
+			return name
+		}
+		return imdsEKSClusterName(ctx)
+	}
+	return ""
+}
+
+// gceClusterName reads the node's cluster-name metadata attribute. "" on any
+// error — fail-silent, like the IMDS reads.
+func gceClusterName(ctx context.Context) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gceClusterNameURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Metadata-Flavor", "Google")
+	return fetchSmall(&http.Client{Timeout: imdsTimeout}, req)
+}
+
+// imdsEKSClusterName reads the instance's EKS cluster tag through IMDSv2. ""
+// when instance metadata tags are off (404), off AWS, or on any error.
+func imdsEKSClusterName(ctx context.Context) string {
+	client := &http.Client{Timeout: imdsTimeout}
+	token := imdsToken(ctx, client)
+	if token == "" {
+		return ""
+	}
+	for _, key := range []string{"aws:eks:cluster-name", "eks:cluster-name"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, imdsTagsURL+key, nil)
+		if err != nil {
+			return ""
+		}
+		req.Header.Set("X-aws-ec2-metadata-token", token)
+		if name := fetchSmall(client, req); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+// fetchSmall sends req and returns the trimmed body (up to 4 KiB) of a
+// successful response, or "" for an error or a status >= 400.
+func fetchSmall(client *http.Client, req *http.Request) string {
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return ""
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// imdsToken gets an IMDSv2 session token, or "" when IMDS is unreachable or
+// refuses (Fargate, hop-limit blocked, non-AWS, network policy).
+func imdsToken(ctx context.Context, client *http.Client) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, imdsTokenURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("X-aws-ec2-metadata-token-ttl-seconds", "60")
+	return fetchSmall(client, req)
+}
+
 // imdsAccountID hits IMDSv2 to read the EC2 instance identity document and
 // returns the accountId. Returns "" on any error (Fargate, hop-limit blocked,
 // non-AWS, network policy, etc.) — fail-silent.
 func imdsAccountID(ctx context.Context) string {
 	client := &http.Client{Timeout: imdsTimeout}
-
-	tokenReq, err := http.NewRequestWithContext(ctx, http.MethodPut, imdsTokenURL, nil)
-	if err != nil {
-		return ""
-	}
-	tokenReq.Header.Set("X-aws-ec2-metadata-token-ttl-seconds", "60")
-	tokenResp, err := client.Do(tokenReq)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = tokenResp.Body.Close() }()
-	if tokenResp.StatusCode >= 400 {
-		return ""
-	}
-	tokenBytes, err := io.ReadAll(io.LimitReader(tokenResp.Body, 4096))
-	if err != nil {
-		return ""
-	}
-	token := strings.TrimSpace(string(tokenBytes))
+	token := imdsToken(ctx, client)
 	if token == "" {
 		return ""
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/nudgebee/nudgebee-agent/pkg/config"
 	"github.com/nudgebee/nudgebee-agent/pkg/observability/prometheus"
 	"github.com/nudgebee/nudgebee-agent/pkg/redact"
+	"github.com/nudgebee/nudgebee-agent/pkg/telemetry"
 )
 
 // Values of the health report's prometheusBackend.
@@ -63,14 +64,15 @@ func clickhousePromQLURL(cfg *config.Config) string {
 // ClickHouse user and query limits (clickhouseQueryLimits), and leaves the
 // client's configured authorizer for any Prometheus that SetURL points it at
 // later. Set once, at startup: the URL changes at runtime, the authorizer
-// does not.
-func clickhousePromQLRequests(c *prometheus.Client, chURL, user, password string) {
+// does not. It returns the ClickHouse authorizer, for other requests to chURL.
+func clickhousePromQLRequests(c *prometheus.Client, chURL, user, password string) prometheus.Authorizer {
 	var maxWait time.Duration
 	if c.HTTP != nil {
 		maxWait = c.HTTP.Timeout
 	}
 	limits := &clickhouseQueryLimits{auth: prometheus.NewBasicAuth(user, password), maxWait: maxWait}
 	c.Auth = prometheus.ForURL(chURL, limits, c.Auth)
+	return limits
 }
 
 // clickhousePromQLMaxMemory caps one PromQL query's memory in ClickHouse
@@ -232,13 +234,26 @@ func prometheusProxyURL(c *prometheus.Client, chURL string) func() string {
 	}
 }
 
+// prometheusRetention is the Prometheus retention for the heartbeat, or ""
+// on the ClickHouse fallback: ClickHouse has no /api/v1/status/flags, and
+// asking it every heartbeat only fills its log with errors.
+func prometheusRetention(ctx context.Context, c *prometheus.Client, chURL string, logger *slog.Logger) string {
+	if promBackend(c, chURL) == promBackendClickHouse {
+		return ""
+	}
+	return telemetry.PrometheusRetention(ctx, c, logger)
+}
+
 // nodeAgentCountQuery returns one series per node agent on the given backend.
 // A Prometheus has the scrape-made `up` series; ClickHouse's TimeSeries table
 // does not, so there each node agent is one instance of its own metrics, of
-// this cluster when the data carries a cluster label.
+// this cluster when the data carries a cluster label. It counts
+// node_resources_cpu_logical_cores, one series per node agent: over the
+// per-connection TCP series a 26-node cluster's count took about 8s, past the
+// heartbeat's 5s limit, and every node agent showed as disconnected.
 func nodeAgentCountQuery(backend, cluster string) string {
 	if backend == promBackendClickHouse {
-		return `count by (instance) (container_net_tcp_bytes_sent_total` + clusterSelector(cluster) + `)`
+		return `count by (instance) (node_resources_cpu_logical_cores` + clusterSelector(cluster) + `)`
 	}
 	return `up{job=~"(.+/)?nudgebee(-.*)?-node-agent"}`
 }

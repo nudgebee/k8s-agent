@@ -71,7 +71,18 @@ type PrometheusEnricher struct {
 // NewPrometheusEnricher wires the enricher to a *prometheus.Client. accountID
 // is stamped into the Finding's evidence.
 func NewPrometheusEnricher(c *prometheus.Client, accountID string) *PrometheusEnricher {
-	return &PrometheusEnricher{q: promClientAdapter{c: c}, accountID: accountID}
+	return NewPrometheusEnricherWithQuerier(PromClientQuerier(c), accountID)
+}
+
+// NewPrometheusEnricherWithQuerier wires the enricher to q, for a caller
+// that serves some lookups from somewhere other than the Prometheus client.
+func NewPrometheusEnricherWithQuerier(q PromQuerier, accountID string) *PrometheusEnricher {
+	return &PrometheusEnricher{q: q, accountID: accountID}
+}
+
+// PromClientQuerier adapts c to PromQuerier.
+func PromClientQuerier(c *prometheus.Client) PromQuerier {
+	return promClientAdapter{c: c}
 }
 
 // HandleEnricher implements `prometheus_enricher`. Single-query path —

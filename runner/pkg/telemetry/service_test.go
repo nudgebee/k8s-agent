@@ -172,7 +172,7 @@ func TestService_PostsClusterStatsProviderFields(t *testing.T) {
 	}
 
 	// Raw JSON-key assertion — guards against omitempty regressions and against
-	// rename of any of the six contract field names.
+	// rename of any of the contract field names.
 	var raw struct {
 		Stats map[string]any `json:"stats"`
 	}
@@ -187,6 +187,7 @@ func TestService_PostsClusterStatsProviderFields(t *testing.T) {
 		"provider_zone",
 		"provider_project_id",
 		"provider_resource_group",
+		"provider_cluster_name",
 	} {
 		if _, ok := raw.Stats[k]; !ok {
 			t.Errorf("stats missing key %q (omitempty regression?). keys present: %v", k, raw.Stats)

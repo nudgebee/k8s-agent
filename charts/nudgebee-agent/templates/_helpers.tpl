@@ -428,6 +428,12 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
       value: {{ . | quote }}
     {{- end }}
     {{- end }}
+    {{- /* kube-state-metrics series from the runner's informers, which the
+         collector writes to the TimeSeries table (collector-timeseries.yaml). */}}
+    {{- if and (include "nudgebee-agent.clickhouse.installed" .) (dig "timeseries" "enabled" false .Values.clickhouse) (not (has "KUBE_STATE_METRICS_ENABLED" $envVarNames)) }}
+    - name: KUBE_STATE_METRICS_ENABLED
+      value: "true"
+    {{- end }}
     {{- end }}
     {{- /*
     Password source, in precedence order: runner.clickhouse_password (lands in

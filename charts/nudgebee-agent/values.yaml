@@ -14,6 +14,14 @@ global:
   # {name: ...} entries. The opentelemetry-collector subchart reads only its
   # own opentelemetry-collector.imagePullSecrets.
   imagePullSecrets: []
+  # Image of the collector's wait-for-clickhouse init container
+  # (opentelemetry-collector.initContainers). Point it at your mirror when you
+  # pull from one. It is here because that init container is rendered by the
+  # collector subchart, which sees only global, and whose values reject keys of
+  # their own. It needs bash. A mirror that needs credentials needs them in
+  # opentelemetry-collector.imagePullSecrets: global.imagePullSecrets does not
+  # reach the collector pod.
+  clickhouseWaitImage: registry.access.redhat.com/ubi9/ubi-micro:9.9-1794478307
 enablePrometheusStack: true
 # Labels stamped onto the PrometheusRule, ServiceMonitor and PodMonitor this chart ships,
 # so the cluster's Prometheus will actually select them. Must match the Prometheus CR's
@@ -625,7 +633,7 @@ nodeAgent:
   image:
     repository: ghcr.io/nudgebee/node-agent
     pullPolicy: IfNotPresent
-    tag: 0.1.16
+    tag: 0.1.17
   resources:
     requests:
       cpu: "100m"
@@ -672,6 +680,14 @@ opentelemetry-collector:
       cpu: 250m
       memory: 512Mi
   mode: deployment
+  # Restarts the collector on every upgrade. The subchart's checksum/config
+  # covers only its own ConfigMap, not <release>-collector-timeseries (the
+  # second --config file below), so a change to that file alone left the
+  # collector running the old pipeline: new TimeSeries metrics were never
+  # written. The subchart renders this with tpl, where only .Release is shared
+  # with this chart, so the release revision stands in for a checksum.
+  podAnnotations:
+    nudgebee.io/release-revision: '{{ .Release.Revision }}'
   extraEnvs:
     - name: CLICKHOUSE_PASSWORD
       valueFrom:
@@ -689,13 +705,13 @@ opentelemetry-collector:
   # ClickHouse (every install, and an upgrade that restarts both) crash-looped
   # until ClickHouse was up. It waits for the host and port of
   # config.exporters.clickhouse.endpoint (the subchart fills in the {{ }}),
-  # without a time limit, and does not wait when that exporter is gone. The
-  # image is Red Hat's ubi-micro. Pin it by tag: Red Hat's chart check does not
-  # recognise the digest of a multi-arch image. Helm replaces lists: an override
-  # of initContainers drops this one unless it repeats it.
+  # without a time limit, and does not wait when that exporter is gone. Its
+  # image is global.clickhouseWaitImage, pinned by tag: Red Hat's chart check
+  # does not recognise the digest of a multi-arch image. Helm replaces lists: an
+  # override of initContainers drops this one unless it repeats it.
   initContainers:
     - name: wait-for-clickhouse
-      image: registry.access.redhat.com/ubi9/ubi-micro:9.9-1794478307
+      image: '{{ .Values.global.clickhouseWaitImage }}'
       imagePullPolicy: IfNotPresent
       env:
         - name: CLICKHOUSE_ENDPOINT
@@ -994,11 +1010,18 @@ clickhouse:
   #   /prometheus/api/v1 on its HTTP port;
   # - a Job after each install and upgrade creates the table (7-day TTL);
   # - the collector scrapes this release's node agents and remote-writes the
-  #   metrics the service map reads (templates/collector-timeseries.yaml). It
+  #   metrics the service map reads, plus container CPU and memory under the
+  #   kubelet's names (container_cpu_usage_seconds_total,
+  #   container_memory_working_set_bytes, with namespace/pod/container/node
+  #   labels) and node CPU and memory (templates/collector-timeseries.yaml). It
   #   does this through a second config file, added by the collector's
   #   extraVolumes, extraVolumeMounts and command.extraArgs: keep those
   #   entries when overriding the lists. Turning this on or off on a running
-  #   install reaches the collector when its pod restarts.
+  #   install reaches the collector when its pod restarts;
+  # - the runner serves a subset of kube-state-metrics (pod requests, limits,
+  #   phase and owners, workload replicas, HPAs, node allocatable) from its
+  #   informer cache at /metrics/kube-state, which only this pipeline scrapes,
+  #   so a cluster with no kube-state-metrics still has them.
   # The pipeline scrapes every node agent, so the collector needs more memory:
   # the 2Gi default of opentelemetry-collector.resources.limits.memory covers
   # about 30 nodes (a 24-node cluster runs at about 1.3GiB); raise it on larger
