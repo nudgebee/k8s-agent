@@ -160,12 +160,17 @@ data:
       # kube-state-metrics series, for rightsizing, anomalies and charts, and
       # the log message counts behind the error counts, log patterns and log
       # spike events (one series per container, level and pattern: tens per
-      # node).
+      # node), and the AI call counters behind the AI Gateway's AI Calls tab
+      # (one series per container, model and status or token type, only for
+      # containers that call an AI provider; nothing without
+      # ENABLE_LLM_CAPTURE), with the capture outcomes and node_agent_info
+      # (one series per node agent) it reads the agent version from. The
+      # LLM latency histograms stay out: nothing reads them here.
       filter/node_agent_ts:
         error_mode: ignore
         metrics:
           metric:
-            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_log_messages_total|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$") and not IsMatch(name, "^kube_")
+            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_log_messages_total|container_llm_(requests|tokens)_total|node_agent_llm_capture_total|node_agent_info|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$") and not IsMatch(name, "^kube_")
     exporters:
       # Writes as the clickhouse exporter's user: the read-only user can't insert.
       prometheus_remote_write/clickhouse_ts:

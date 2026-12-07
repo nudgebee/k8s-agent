@@ -453,9 +453,17 @@ jobs:
           lm = {"__name__": "container_log_messages_total", "container_id": "/k8s/ns1/pod-1/app", "level": "error", "pattern_hash": "abc", "sample": "boom", "nb_node": "node-a"}
           got = apply(lm)
           assert got == {k: v for k, v in lm.items() if k != "nb_node"}, got
-          for name in ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes", "container_log_messages_total", "node_resources_cpu_usage_seconds_total", "node_resources_memory_available_bytes", "container_net_tcp_successful_connects_total", "container_resources_cpu_throttled_seconds_total"):
+          # AI call counters keep their labels: the AI Calls tab groups on
+          # container_id and the gen_ai_* labels, and reads the agent version
+          # from node_agent_info.
+          llm = {"__name__": "container_llm_tokens_total", "container_id": "/k8s/ns1/pod-1/app", "gen_ai_provider_name": "openai", "gen_ai_request_model": "gpt-4o", "gen_ai_operation_name": "chat", "server_address": "api.openai.com", "gen_ai_token_type": "output", "nb_node": "node-a"}
+          got = apply(llm)
+          assert got == {k: v for k, v in llm.items() if k != "nb_node"}, got
+          got = apply({"__name__": "node_agent_info", "version": "0.1.17", "nb_node": "node-a"})
+          assert got == {"__name__": "node_agent_info", "version": "0.1.17"}, got
+          for name in ("container_cpu_usage_seconds_total", "container_memory_working_set_bytes", "container_log_messages_total", "container_llm_requests_total", "container_llm_tokens_total", "node_agent_llm_capture_total", "node_agent_info", "node_resources_cpu_usage_seconds_total", "node_resources_memory_available_bytes", "container_net_tcp_successful_connects_total", "container_resources_cpu_throttled_seconds_total"):
               assert kept(name), name
-          for name in ("container_resources_memory_rss_bytes", "container_resources_cpu_usage_seconds_total", "node_resources_memory_cached_bytes"):
+          for name in ("container_resources_memory_rss_bytes", "container_resources_cpu_usage_seconds_total", "node_resources_memory_cached_bytes", "container_llm_request_duration_seconds_bucket", "container_llm_time_to_first_token_seconds_bucket", "node_agent_llm_capture_drops_total"):
               assert not kept(name), name
           # The kube-state-metrics series the runner serves: a job of their own, on a
           # path a customer Prometheus does not scrape, and the runner
