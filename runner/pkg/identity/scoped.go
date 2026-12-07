@@ -46,7 +46,10 @@ func (s *Set) ScopedToken(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("scoped identity %q: %w", name, err)
 	}
-	if st, ok := s.ScopedStatuses()[name]; ok && st.OK {
+	s.mu.RLock()
+	proven := s.scopedStatus[name].OK
+	s.mu.RUnlock()
+	if proven {
 		return token, nil
 	}
 	warning, err := s.proveIdentity(ctx, c)
