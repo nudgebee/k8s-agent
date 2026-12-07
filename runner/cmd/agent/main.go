@@ -172,6 +172,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// working. Add an action here where it is registered as a light action.
 	// A rule narrows that to some requests; nil = every request.
 	writeLightActions := map[string]auth.SignedRule{}
+	// relayOnlyActions run only for a request the relay signed: never a light
+	// action, never from the task queue.
+	relayOnlyActions := map[string]struct{}{}
 
 	// registerProxy wires a read-only proxy datasource so the backend never
 	// gets a 401 "not in light-action allowlist" or 404 "action not
@@ -643,6 +646,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			// reads through it keep the light-action path.
 			writeLightActions["kubectl_command_executor"] = isWriteKubectlCommand
 		}
+		// Scoped kubectl (runner.scopedIdentities): never a light action and
+		// never from the task queue, so only a relay-signed request runs it;
+		// registered everywhere so an undeclared name gets a clear refusal.
+		handlers[kube.ScopedActionName] = kube.ScopedHandler(scopedKubectl(ids, kubeRestCfg, installNamespace(cfg), cfg.ScopedKubectlDir), cfg.AccountID)
+		relayOnlyActions[kube.ScopedActionName] = struct{}{}
 		logger.Info("kube primitives enabled", "actions", len(kh), "kubectl_allow_write", cfg.KubectlAllowWrite)
 
 		// list_helm_releases decodes Helm release Secrets here and returns chart
@@ -901,6 +909,10 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			logger.Info("pod_script_run_enricher requires a signed request")
 		}
 	}
+	for name := range relayOnlyActions {
+		// Whatever refresh_playbook later puts on the light-action list.
+		signedOnly[name] = nil
+	}
 	validator.SignedOnly = signedOnly
 	// Pod-shell start/exec, every API-proxy call and Grafana / Prometheus
 	// writes follow the same switch.
@@ -941,9 +953,10 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	mreg := metrics.New()
 	guardIdentityActions(handlers, ids)
 	disp := dispatch.New(dispatch.Config{
-		Logger:          logger,
-		LongTaskTimeout: longTaskTimeout,
-		LongActions:     longActions,
+		Logger:           logger,
+		LongTaskTimeout:  longTaskTimeout,
+		LongActions:      longActions,
+		RelayOnlyActions: relayOnlyActions,
 	}, validator, handlers)
 	disp.SetMetrics(mreg)
 
@@ -1458,6 +1471,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 
 					IdentityMode:     identityMode(ids),
 					IdentityProblems: identityProblems(ids),
+					ScopedIdentities: ids.ScopedNames(),
 				}
 			},
 			LightActions: func() []string {

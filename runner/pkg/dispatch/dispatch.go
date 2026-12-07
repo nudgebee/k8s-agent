@@ -51,6 +51,10 @@ type Config struct {
 	// Handle path always uses TaskTimeout (no long action reaches it).
 	LongTaskTimeout time.Duration
 	LongActions     map[string]struct{}
+
+	// RelayOnlyActions never run through HandleTrusted: they need a request
+	// the relay signed, which only the WS path carries.
+	RelayOnlyActions map[string]struct{}
 }
 
 // Metrics is the optional metrics sink. Pass *metrics.Registry from main, or
@@ -142,6 +146,10 @@ func (d *Dispatcher) HandleTrusted(ctx context.Context, actionName string, param
 	handler, ok := d.handlers[actionName]
 	if !ok {
 		return nil, false, nil
+	}
+	if _, relayOnly := d.cfg.RelayOnlyActions[actionName]; relayOnly {
+		logger.Warn("dispatch: action needs a relay-signed request, refused on the task path")
+		return nil, true, fmt.Errorf("action %q needs a request signed by the relay; it does not run from the task queue", actionName)
 	}
 	pool := d.normal
 	if highPriority {

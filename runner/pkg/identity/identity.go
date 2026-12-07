@@ -56,9 +56,15 @@ type Set struct {
 	Split                      bool
 	Namespace                  string
 	Base, Reader, Exec, Writer *Clients
+	// Scoped are the chart's runner.scopedIdentities, by declared name. Their
+	// tokens are minted per command (ScopedToken), never kept refreshed.
+	Scoped map[string]*Clients
 
 	mu     sync.RWMutex
 	status map[string]Status
+	// scopedStatus is kept apart from status: Check and Watch do not cover
+	// scoped identities, which are proven when first used.
+	scopedStatus map[string]Status
 }
 
 // Config names the ServiceAccounts of a split Set. ExecSA and WriterSA may be
@@ -66,6 +72,8 @@ type Set struct {
 type Config struct {
 	Namespace                  string
 	ReaderSA, ExecSA, WriterSA string
+	// Scoped maps a declared scoped identity name to its ServiceAccount.
+	Scoped map[string]string
 }
 
 // Legacy returns a Set where every identity is the base client.
@@ -81,10 +89,11 @@ func NewSplit(base *rest.Config, baseTyped kubernetes.Interface, baseDyn dynamic
 		return nil, fmt.Errorf("identity: split mode needs a namespace and a reader service account")
 	}
 	s := &Set{
-		Split:     true,
-		Namespace: cfg.Namespace,
-		Base:      &Clients{Name: NameBase, Typed: baseTyped, Dynamic: baseDyn, Rest: base},
-		status:    map[string]Status{},
+		Split:        true,
+		Namespace:    cfg.Namespace,
+		Base:         &Clients{Name: NameBase, Typed: baseTyped, Dynamic: baseDyn, Rest: base},
+		status:       map[string]Status{},
+		scopedStatus: map[string]Status{},
 	}
 	var err error
 	if s.Reader, err = newClients(NameReader, base, baseTyped, cfg.Namespace, cfg.ReaderSA, logger); err != nil {
@@ -99,6 +108,22 @@ func NewSplit(base *rest.Config, baseTyped kubernetes.Interface, baseDyn dynamic
 		if s.Writer, err = newClients(NameWriter, base, baseTyped, cfg.Namespace, cfg.WriterSA, logger); err != nil {
 			return nil, err
 		}
+	}
+	for name, sa := range cfg.Scoped {
+		if name == "" || sa == "" {
+			return nil, fmt.Errorf("identity: scoped identity %q needs a name and a service account", name)
+		}
+		if sa == cfg.ReaderSA || sa == cfg.ExecSA || sa == cfg.WriterSA {
+			return nil, fmt.Errorf("identity: scoped identity %q may not use the %s service account", name, sa)
+		}
+		c, err := newClients(ScopedPrefix+name, base, baseTyped, cfg.Namespace, sa, logger)
+		if err != nil {
+			return nil, err
+		}
+		if s.Scoped == nil {
+			s.Scoped = map[string]*Clients{}
+		}
+		s.Scoped[name] = c
 	}
 	return s, nil
 }

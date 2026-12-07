@@ -206,10 +206,11 @@ func (s *Set) proveIdentity(ctx context.Context, c *Clients) (warning string, er
 	if !ok {
 		return "", nil
 	}
-	if c.Name == NameWriter {
-		// The writer's own rules (customClusterRoleRules with `*` resources)
-		// may grant the probed right: inconclusive, not a failure.
-		return "self subject review not served and the writer's own rules allow the negative probe (create serviceaccounts/token); identity not proven", nil
+	if c.Name == NameWriter || strings.HasPrefix(c.Name, ScopedPrefix) {
+		// The writer's own rules (customClusterRoleRules with `*` resources),
+		// or a scoped identity's, may grant the probed right: inconclusive,
+		// not a failure.
+		return "self subject review not served and the identity's own rules allow the negative probe (create serviceaccounts/token); identity not proven", nil
 	}
 	return "", fmt.Errorf("negative probe allowed (create serviceaccounts/token): requests may be going out as the runner")
 }

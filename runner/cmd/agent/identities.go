@@ -52,6 +52,7 @@ func setupIdentities(ctx context.Context, cfg *config.Config, typed kubernetes.I
 		ReaderSA:  cfg.ReaderServiceAccount,
 		ExecSA:    cfg.ExecServiceAccount,
 		WriterSA:  cfg.WriterServiceAccount,
+		Scoped:    cfg.ScopedIdentities,
 	}, logger)
 	if err != nil {
 		return nil, false, fmt.Errorf("split identities: %w", err)
@@ -63,7 +64,7 @@ func setupIdentities(ctx context.Context, cfg *config.Config, typed kubernetes.I
 	st := ids.Check(ctx, readerProbeResources, logger)
 	logger.Info("identities: split mode",
 		"reader", cfg.ReaderServiceAccount, "exec", cfg.ExecServiceAccount, "writer", cfg.WriterServiceAccount,
-		"reader_ok", st.OK)
+		"scoped", ids.ScopedNames(), "reader_ok", st.OK)
 	startedReady := st.OK
 	go ids.Watch(ctx, identityRecheckEvery, readerProbeResources, logger, func(st identity.Status) {
 		if st.OK && !startedReady {
@@ -99,6 +100,21 @@ func kubectlCredentials(ids *identity.Set, restCfg *rest.Config, namespace strin
 		c.Writer = ids.Writer.Tokens.Token
 	}
 	return c
+}
+
+// scopedKubectl runs kubectl_command_executor_scoped commands with a token
+// minted per command for the named scoped identity. In legacy mode no
+// identity is declared, so every request is refused.
+func scopedKubectl(ids *identity.Set, restCfg *rest.Config, namespace, workDir string) *kube.ScopedKubectl {
+	s := &kube.ScopedKubectl{
+		WorkDir:  workDir,
+		Declared: func(name string) bool { _, ok := ids.Scoped[name]; return ids.Split && ok },
+		Token:    ids.ScopedToken,
+	}
+	if restCfg != nil {
+		s.Cluster = kube.Credentials{Server: restCfg.Host, CAFile: restCfg.CAFile, CAData: restCfg.CAData, Namespace: namespace}
+	}
+	return s
 }
 
 // writerActions change the customer's cluster; they need the writer identity.
@@ -168,12 +184,18 @@ func identityProblems(ids *identity.Set) map[string]string {
 		return nil
 	}
 	out := map[string]string{}
-	for name, st := range ids.Statuses() {
+	add := func(name string, st identity.Status) {
 		if !st.OK {
 			out[name] = st.Reason
 		} else if st.Warning != "" {
 			out[name] = "warning: " + st.Warning
 		}
+	}
+	for name, st := range ids.Statuses() {
+		add(name, st)
+	}
+	for name, st := range ids.ScopedStatuses() {
+		add(identity.ScopedPrefix+name, st)
 	}
 	return out
 }

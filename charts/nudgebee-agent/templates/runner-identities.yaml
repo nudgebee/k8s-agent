@@ -15,7 +15,8 @@ agent's own read/change decision and the audit log names the identity:
 
 The runner's own account keeps its ClusterRole in this release, so an older
 runner image on this chart behaves as before; it also gets `create
-serviceaccounts/token` on exactly these accounts.
+serviceaccounts/token` on exactly these accounts and on the scoped identities
+(runner-scoped-identities.yaml).
 */}}
 {{- if .Values.runner.splitIdentities }}
 {{- $fullname := include "nudgebee-agent.fullname" . }}
@@ -156,6 +157,9 @@ rules:
     resourceNames:
     {{- range $sa := $accounts }}
       - {{ $fullname }}-{{ $sa }}
+    {{- end }}
+    {{- range $id := (.Values.runner.scopedIdentities | default list) }}
+      - {{ $fullname }}-scoped-{{ $id.name }}
     {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

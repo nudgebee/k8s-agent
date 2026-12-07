@@ -88,6 +88,18 @@ func Handlers(c *Client, k *KubectlExecutor, accountID string) map[string]dispat
 	return hs
 }
 
+// ScopedHandler is the ScopedActionName handler. Register it outside the
+// light-action list: it runs only for a request the relay signed.
+func ScopedHandler(s *ScopedKubectl, accountID string) dispatch.Handler {
+	return func(ctx context.Context, p map[string]any) (any, error) {
+		data, err := s.Run(ctx, strParam(p, "command"), strParam(p, cmdout.Param), strParam(p, ScopedIdentityParam))
+		if err != nil {
+			return nil, err
+		}
+		return wrapAsFinding(accountID, data)
+	}
+}
+
 // wrapAsFinding marshals payload into a single JsonBlock and returns the
 // Finding envelope. Errors here are unreachable in practice
 // (json.Marshal of a kube payload that already round-tripped through

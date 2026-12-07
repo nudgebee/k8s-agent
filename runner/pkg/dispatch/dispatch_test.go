@@ -614,3 +614,20 @@ func TestDispatch_DuplicateDeliveryOfAMutationIs409(t *testing.T) {
 		t.Fatalf("handler ran %d times; want once", got)
 	}
 }
+
+// A relay-only action never runs from the task queue, which carries no relay
+// signature.
+func TestHandleTrusted_RelayOnlyActionRefused(t *testing.T) {
+	ran := false
+	d := New(Config{RelayOnlyActions: map[string]struct{}{"scoped": {}}}, nil, map[string]Handler{
+		"scoped": func(context.Context, map[string]any) (any, error) { ran = true; return "ok", nil },
+		"other":  func(context.Context, map[string]any) (any, error) { return "ok", nil },
+	})
+	data, ok, err := d.HandleTrusted(context.Background(), "scoped", nil, false)
+	if !ok || err == nil || data != nil || ran {
+		t.Fatalf("scoped: data=%v ok=%v err=%v ran=%v, want refused without running", data, ok, err, ran)
+	}
+	if _, ok, err := d.HandleTrusted(context.Background(), "other", nil, false); !ok || err != nil {
+		t.Fatalf("other: ok=%v err=%v", ok, err)
+	}
+}

@@ -249,6 +249,12 @@ type Config struct {
 	// Exec/WriterServiceAccount are empty when the chart disabled them.
 	ExecServiceAccount   string
 	WriterServiceAccount string
+	// ScopedIdentities maps each runner.scopedIdentities name to its
+	// ServiceAccount (RUNNER_SCOPED_IDENTITIES, "name=sa,name=sa"); split
+	// mode only. ScopedKubectlDir is where scoped kubectl commands get their
+	// working directory (SCOPED_KUBECTL_DIR).
+	ScopedIdentities map[string]string
+	ScopedKubectlDir string
 
 	// ScannerAutoCopyPullSecrets lets image scans pull private images by copying
 	// the scanned workload's imagePullSecrets into the scanner namespace. On by
@@ -446,6 +452,8 @@ func FromEnv() (*Config, error) {
 		ReaderServiceAccount:      os.Getenv("READER_SERVICE_ACCOUNT"),
 		ExecServiceAccount:        os.Getenv("EXEC_SERVICE_ACCOUNT"),
 		WriterServiceAccount:      os.Getenv("WRITER_SERVICE_ACCOUNT"),
+		ScopedIdentities:          ParseScopedIdentities(os.Getenv("RUNNER_SCOPED_IDENTITIES")),
+		ScopedKubectlDir:          os.Getenv("SCOPED_KUBECTL_DIR"),
 		// On by default: an image scan runs the target image as its own container,
 		// and the node-local copy it relies on is routinely gone by scan time
 		// (containerd GCs the image record, the workload rolled, a spot node was
@@ -623,6 +631,24 @@ func ParseTriggerRateLimits(s string) map[string]time.Duration {
 			continue
 		}
 		out[name] = d
+	}
+	return out
+}
+
+// ParseScopedIdentities parses RUNNER_SCOPED_IDENTITIES, "name=sa,name=sa",
+// into name -> ServiceAccount. Entries without both parts are skipped; nil
+// when there are none.
+func ParseScopedIdentities(s string) map[string]string {
+	var out map[string]string
+	for _, pair := range strings.Split(s, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if ok && k != "" && v != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
+		}
 	}
 	return out
 }

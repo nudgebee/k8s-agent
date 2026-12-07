@@ -1,0 +1,82 @@
+{{- /*
+Scoped identities (runner.scopedIdentities). Each entry is a ServiceAccount
+<fullname>-scoped-<name> with exactly the rules the entry lists: clusterRules
+in a ClusterRole, namespaceRules in a Role per namespace. An automation step
+names the identity, and the runner runs that step's kubectl command with a
+short-lived token for it, so the API server allows only what these rules
+grant. The runner can mint those tokens (runner-identities.yaml) but never
+runs anything else as these accounts.
+*/}}
+{{- include "nudgebee-agent.validateScopedIdentities" . }}
+{{- if .Values.runner.splitIdentities }}
+{{- $fullname := include "nudgebee-agent.fullname" . }}
+{{- $pullSecrets := include "nudgebee-agent.imagePullSecrets" (dict "secrets" .Values.runnerServiceAccount.imagePullSecrets "root" .) }}
+{{- range $id := (.Values.runner.scopedIdentities | default list) }}
+{{- $sa := printf "%s-scoped-%s" $fullname $id.name }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: scoped-identity
+{{- with $pullSecrets }}
+{{ . }}
+{{- end }}
+{{- with $id.clusterRules }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $sa }}
+  labels:
+    app.kubernetes.io/component: scoped-identity
+rules:
+{{ toYaml . | indent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $sa }}
+  labels:
+    app.kubernetes.io/component: scoped-identity
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $sa }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- range $ns, $rules := ($id.namespaceRules | default dict) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: scoped-identity
+rules:
+{{ toYaml $rules | indent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/component: scoped-identity
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $sa }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- end }}

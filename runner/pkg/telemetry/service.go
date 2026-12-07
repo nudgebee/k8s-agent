@@ -146,6 +146,9 @@ type ActivityStats struct {
 	// (identity -> reason); empty when all pass. No omitempty (jsonb merge).
 	IdentityMode     string            `json:"identityMode"`
 	IdentityProblems map[string]string `json:"identityProblems"`
+	// ScopedIdentities names the chart's runner.scopedIdentities, sorted;
+	// empty when none. No omitempty (jsonb merge).
+	ScopedIdentities []string `json:"scopedIdentities"`
 }
 
 // ClusterStatus is the wire payload posted to /v1/k8s/telemetry.
@@ -291,6 +294,7 @@ type Datasources struct {
 	// Identities; see ActivityStats.
 	IdentityMode     string
 	IdentityProblems map[string]string
+	ScopedIdentities []string
 }
 
 // Service is the periodic poster.
@@ -475,6 +479,7 @@ func (s *Service) probe(ctx context.Context, ds Datasources) ActivityStats {
 
 		IdentityMode:     ds.IdentityMode,
 		IdentityProblems: nonNilProblems(ds.IdentityProblems),
+		ScopedIdentities: nonNilNames(ds.ScopedIdentities),
 	}
 
 	// Prometheus: connectivity is computed by the caller via an authenticated
@@ -722,4 +727,11 @@ func nonNilProblems(m map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	return m
+}
+
+func nonNilNames(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }

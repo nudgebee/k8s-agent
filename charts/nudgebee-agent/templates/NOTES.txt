@@ -44,3 +44,10 @@ larger clusters raise opentelemetry-collector.resources.limits.memory above the
 1Gi default and watch the collector's memory. Turning the flag on or off on a
 running install reaches the collector when its pod restarts.
 {{- end }}
+{{- with include "nudgebee-agent.scopedIdentitiesSensitive" . }}
+
+WARNING: runner.scopedIdentities {{ . }} grant Secrets, a wildcard resource or
+a connect subresource (exec, attach, portforward, proxy). The scoped kubectl
+action never runs those commands, but anything else holding a token for these
+accounts could. Remove those rules unless you need them.
+{{- end }}
