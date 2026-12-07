@@ -21,10 +21,12 @@ package telemetry
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -47,6 +49,11 @@ type ProviderInfo struct {
 	// can differ from the name chosen at install (CLUSTER_NAME). The backend
 	// links the cluster to its managed cluster by it. "" when unknown.
 	ClusterName string
+	// TokenIssuer is the issuer (`iss`) of the agent's own service-account token.
+	// On EKS it is the cluster's OIDC issuer, unique per cluster and readable on
+	// every node type (Fargate included) without IMDS; the backend links an EKS
+	// cluster to its managed cluster by it. "" when the token can't be read.
+	TokenIssuer string
 }
 
 // Cluster-provider type names (string-equivalent of the ClusterProviderType enum).
@@ -102,6 +109,10 @@ var (
 	// gceClusterNameURL is the attribute GKE sets on every node VM. The Workload
 	// Identity metadata server serves it too.
 	gceClusterNameURL = "http://metadata.google.internal/computeMetadata/v1/instance/attributes/cluster-name"
+
+	// serviceAccountTokenPath is the token Kubernetes mounts into the agent's pod
+	// (the one client-go's in-cluster config uses).
+	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 )
 
 var azureProviderIDRE = regexp.MustCompile(`(?i)/subscriptions/([^/]+)/resourceGroups/([^/]+)/`)
@@ -128,7 +139,38 @@ func DetectProvider(ctx context.Context, cs kubernetes.Interface, logger *slog.L
 	info := ProviderInfo{Provider: findClusterProvider(nodes)}
 	info.Region, info.Zone, info.AccountNumber, info.ProjectID, info.ResourceGroup = parseProviderMetadata(ctx, nodes)
 	info.ClusterName = providerClusterName(ctx, nodes)
+	info.TokenIssuer = serviceAccountTokenIssuer()
 	return info
+}
+
+// serviceAccountTokenIssuer returns the `iss` claim of the agent's service-account
+// token, read from the token's payload without verifying it: the agent is naming
+// the cluster it runs in, not authenticating anyone. "" when the file is missing,
+// the token is not a JWT, or the issuer is not an https URL.
+func serviceAccountTokenIssuer() string {
+	raw, err := os.ReadFile(serviceAccountTokenPath)
+	if err != nil || len(raw) > 64<<10 {
+		return ""
+	}
+	parts := strings.Split(strings.TrimSpace(string(raw)), ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Iss string `json:"iss"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	iss := claims.Iss
+	if !strings.HasPrefix(iss, "https://") || len(iss) > 512 || strings.ContainsFunc(iss, func(r rune) bool { return r < 0x21 || r == 0x7f }) {
+		return ""
+	}
+	return iss
 }
 
 // findClusterProvider runs the 6-step classification chain on the node list.

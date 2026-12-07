@@ -2,9 +2,12 @@ package telemetry
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -85,8 +88,60 @@ func noGCEMetadata(t *testing.T) {
 	t.Cleanup(func() { gceClusterNameURL = orig })
 }
 
+// tokenFile points the service-account token read at a file holding contents, or at a
+// missing file when contents is "", so tests never read a real pod's token.
+func tokenFile(t *testing.T, contents string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "token")
+	if contents != "" {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := serviceAccountTokenPath
+	serviceAccountTokenPath = path
+	t.Cleanup(func() { serviceAccountTokenPath = orig })
+}
+
+// jwt builds an unsigned token-shaped string around payload.
+func jwt(payload string) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(`{"alg":"RS256"}`)) + "." + enc([]byte(payload)) + ".c2ln"
+}
+
+const exampleEKSIssuer = "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE0123456789ABCDEF0123456789"
+
+func TestServiceAccountTokenIssuer(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+		want  string
+	}{
+		{"EKS projected token", jwt(`{"iss":"` + exampleEKSIssuer + `","sub":"system:serviceaccount:ns:sa"}`), exampleEKSIssuer},
+		{"padded payload and trailing newline", strings.Split(jwt(`{"iss":"`+exampleEKSIssuer+`"}`), ".")[0] + "." +
+			base64.URLEncoding.EncodeToString([]byte(`{"iss":"`+exampleEKSIssuer+`"}`)) + ".c2ln\n", exampleEKSIssuer},
+		{"legacy secret token issuer", jwt(`{"iss":"kubernetes/serviceaccount"}`), ""},
+		{"plain http issuer", jwt(`{"iss":"http://issuer.example"}`), ""},
+		{"no issuer", jwt(`{"sub":"x"}`), ""},
+		{"not a JWT", "not-a-token", ""},
+		{"payload not base64", "a.%%%.c", ""},
+		{"payload not JSON", "a." + base64.RawURLEncoding.EncodeToString([]byte("nope")) + ".c", ""},
+		{"control character", jwt(`{"iss":"https://a.example/\u0001"}`), ""},
+		{"missing file", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tokenFile(t, tc.token)
+			if got := serviceAccountTokenIssuer(); got != tc.want {
+				t.Fatalf("serviceAccountTokenIssuer() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDetectProvider(t *testing.T) {
 	noGCEMetadata(t)
+	tokenFile(t, "")
 	type imdsCfg struct {
 		account     string
 		tokenStatus int // 0 → success
@@ -238,6 +293,24 @@ func TestDetectProvider(t *testing.T) {
 				t.Errorf("DetectProvider = %+v\n          want = %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestDetectProvider_TokenIssuer pins the wiring: the token's issuer reaches the
+// detected ProviderInfo alongside the node-derived fields.
+func TestDetectProvider_TokenIssuer(t *testing.T) {
+	noGCEMetadata(t)
+	startIMDSMock(t, "", http.StatusUnauthorized, 0)
+	tokenFile(t, jwt(`{"iss":"`+exampleEKSIssuer+`"}`))
+	n := node("ip-10-0-1-2", "aws:///us-east-1a/i-abc", "v1.28.2-eks-abc1234", map[string]string{
+		"topology.kubernetes.io/region": "us-east-1",
+		"topology.kubernetes.io/zone":   "us-east-1a",
+	})
+
+	got := DetectProvider(context.Background(), fake.NewClientset(&n), nil)
+	want := ProviderInfo{Provider: providerEKS, Region: "us-east-1", Zone: "us-east-1a", TokenIssuer: exampleEKSIssuer}
+	if got != want {
+		t.Errorf("DetectProvider = %+v\n          want = %+v", got, want)
 	}
 }
 
