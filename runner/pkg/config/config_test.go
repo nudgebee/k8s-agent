@@ -445,3 +445,19 @@ func TestParseK8sWatchCustomResources(t *testing.T) {
 		}
 	}
 }
+
+func TestParseScopedIdentities(t *testing.T) {
+	got := ParseScopedIdentities(" ns-a=rel-scoped-ns-a, scaler=rel-scoped-scaler,,bad,=x,y= ")
+	want := map[string]string{"ns-a": "rel-scoped-ns-a", "scaler": "rel-scoped-scaler"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	if len(ParseScopedIdentities("")) != 0 {
+		t.Fatal("empty input must give no identities")
+	}
+}

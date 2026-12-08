@@ -51,6 +51,10 @@ func TestKubectl_RefusesSecretAccess(t *testing.T) {
 		"kubectl get pods -o=go-template-file=/tmp/t",
 		"kubectl get pods --output=custom-columns-file=/tmp/t",
 		"kubectl get pods --output templatefile --template=/tmp/t",
+		// Shorthand clusters set -o too: pflag reads -A, -w as bools first.
+		"kubectl get pods -Ao jsonpath-file=/proc/self/environ",
+		"kubectl get pods -Aogo-template-file=/etc/passwd",
+		"kubectl get pods -wo=custom-columns-file=/tmp/t",
 		// Mounted credential paths.
 		"kubectl get -f /var/run/secrets/kubernetes.io/serviceaccount/token",
 		"kubectl get pods --token-file=/var/run/../run/secrets/x",

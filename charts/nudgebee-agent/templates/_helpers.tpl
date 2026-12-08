@@ -226,6 +226,13 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     - name: WRITER_SERVICE_ACCOUNT
       value: {{ include "nudgebee-agent.fullname" . }}-runner-writer
     {{- end }}
+    {{- with include "nudgebee-agent.scopedIdentitiesEnv" . }}
+    # runner.scopedIdentities (templates/runner-scoped-identities.yaml).
+    - name: RUNNER_SCOPED_IDENTITIES
+      value: {{ . | quote }}
+    - name: SCOPED_KUBECTL_DIR
+      value: /scoped-kubectl
+    {{- end }}
     {{- end }}
     {{- if .Values.runner.scriptPods.allowWrite }}
     - name: SCRIPT_WRITE_SERVICE_ACCOUNT
@@ -468,9 +475,16 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
   {{- if .Values.runner.additional_env_froms }}
   {{ toYaml .Values.runner.additional_env_froms | nindent 2 }}
   {{- end }}
-  {{- with .Values.runner.extraVolumeMounts }}
+  {{- if or .Values.runner.extraVolumeMounts (include "nudgebee-agent.scopedIdentitiesEnv" .) }}
   volumeMounts:
+    {{- with .Values.runner.extraVolumeMounts }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if include "nudgebee-agent.scopedIdentitiesEnv" . }}
+    # Working directory and HOME of scoped kubectl commands, apart from /tmp.
+    - name: scoped-kubectl
+      mountPath: /scoped-kubectl
+    {{- end }}
   {{- end }}
   lifecycle:
     preStop:
@@ -509,9 +523,16 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
 Runner volumes template. Invoked with root context.
 */}}
 {{- define "nudgebee.runner.volumes" -}}
-{{- with .Values.runner.extraVolumes }}
+{{- if or .Values.runner.extraVolumes (include "nudgebee-agent.scopedIdentitiesEnv" .) }}
 volumes:
+  {{- with .Values.runner.extraVolumes }}
   {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- if include "nudgebee-agent.scopedIdentitiesEnv" . }}
+  - name: scoped-kubectl
+    emptyDir:
+      sizeLimit: 256Mi
+  {{- end }}
 {{- end }}
 {{- end }}
 
@@ -1255,4 +1276,101 @@ credentials, from one list in pkg/kube/secretpolicy.go.
 {{- $out = append $out $entry -}}
 {{- end -}}
 {{- toJson $out -}}
+{{- end }}
+
+{{/*
+Validates runner.scopedIdentities and renders nothing. Each entry declares a
+ServiceAccount <fullname>-scoped-<name> that the scoped kubectl action can run
+as. Fails the render on a bad or duplicate name, on entries without
+runner.splitIdentities, and under runner.readOnly on any verb other than
+get, list or watch.
+*/}}
+{{- define "nudgebee-agent.validateScopedIdentities" -}}
+{{- $seen := dict }}
+{{- $ids := .Values.runner.scopedIdentities | default list }}
+{{- if not (kindIs "slice" $ids) }}
+{{- fail "runner.scopedIdentities must be a list" }}
+{{- end }}
+{{- if and $ids (not .Values.runner.splitIdentities) }}
+{{- fail "runner.scopedIdentities needs runner.splitIdentities=true: a scoped identity is a short-lived token the runner mints" }}
+{{- end }}
+{{- range $i, $id := $ids }}
+{{- if not (kindIs "map" $id) }}
+{{- fail (printf "runner.scopedIdentities[%d] must be a map with name, clusterRules and/or namespaceRules" $i) }}
+{{- end }}
+{{- $name := toString ($id.name | default "") }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$" $name) }}
+{{- fail (printf "runner.scopedIdentities[%d].name %q must be a lowercase DNS label of at most 40 characters" $i $name) }}
+{{- end }}
+{{- if has $name (list "reader" "writer" "exec") }}
+{{- fail (printf "runner.scopedIdentities[%d].name %q is reserved" $i $name) }}
+{{- end }}
+{{- if hasKey $seen $name }}
+{{- fail (printf "runner.scopedIdentities: name %q is declared twice" $name) }}
+{{- end }}
+{{- $_ := set $seen $name true }}
+{{- $rules := list }}
+{{- range $r := ($id.clusterRules | default list) }}{{ $rules = append $rules $r }}{{ end }}
+{{- if and $id.namespaceRules (not (kindIs "map" $id.namespaceRules)) }}
+{{- fail (printf "runner.scopedIdentities %q: namespaceRules must map a namespace to a list of rules" $name) }}
+{{- end }}
+{{- range $ns, $nsRules := ($id.namespaceRules | default dict) }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns) }}
+{{- fail (printf "runner.scopedIdentities %q: namespace %q is not a valid namespace name" $name $ns) }}
+{{- end }}
+{{- range $r := ($nsRules | default list) }}{{ $rules = append $rules $r }}{{ end }}
+{{- end }}
+{{- if not $rules }}
+{{- fail (printf "runner.scopedIdentities %q: give clusterRules or namespaceRules" $name) }}
+{{- end }}
+{{- range $r := $rules }}
+{{- if or (not (kindIs "map" $r)) (not $r.verbs) }}
+{{- fail (printf "runner.scopedIdentities %q: every rule needs verbs" $name) }}
+{{- end }}
+{{- if $.Values.runner.readOnly }}
+{{- range $v := $r.verbs }}
+{{- if not (has $v (list "get" "list" "watch")) }}
+{{- fail (printf "runner.readOnly is on, but runner.scopedIdentities %q grants %q: a read-only agent allows only get, list and watch" $name $v) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+RUNNER_SCOPED_IDENTITIES value: name=serviceaccount pairs, comma separated.
+Empty when none are declared or split identities are off.
+*/}}
+{{- define "nudgebee-agent.scopedIdentitiesEnv" -}}
+{{- if .Values.runner.splitIdentities }}
+{{- $fullname := include "nudgebee-agent.fullname" . }}
+{{- $pairs := list }}
+{{- range $id := (.Values.runner.scopedIdentities | default list) }}
+{{- $pairs = append $pairs (printf "%s=%s-scoped-%s" $id.name $fullname $id.name) }}
+{{- end }}
+{{- join "," $pairs }}
+{{- end }}
+{{- end }}
+
+{{/*
+Names of scoped identities whose rules grant Secrets or a connect
+subresource (exec, attach, portforward, proxy). Allowed, but worth a NOTES
+warning: the scoped kubectl action still refuses those commands.
+*/}}
+{{- define "nudgebee-agent.scopedIdentitiesSensitive" -}}
+{{- $out := list }}
+{{- range $id := (.Values.runner.scopedIdentities | default list) }}
+{{- $rules := list }}
+{{- range $r := ($id.clusterRules | default list) }}{{ $rules = append $rules $r }}{{ end }}
+{{- range $ns, $nsRules := ($id.namespaceRules | default dict) }}{{ range $r := ($nsRules | default list) }}{{ $rules = append $rules $r }}{{ end }}{{ end }}
+{{- range $r := $rules }}
+{{- range $res := ($r.resources | default list) }}
+{{- if or (eq $res "*") (eq $res "secrets") (regexMatch "/(exec|attach|portforward|proxy)$" $res) }}
+{{- $out = append $out $id.name }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $out | uniq | join ", " }}
 {{- end }}

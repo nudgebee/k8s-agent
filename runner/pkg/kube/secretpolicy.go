@@ -186,8 +186,18 @@ func checkOutputFormats(args []string) error {
 			v = args[i+1]
 		case strings.HasPrefix(a, "--output="):
 			v = strings.TrimPrefix(a, "--output=")
-		case strings.HasPrefix(a, "-o") && !strings.HasPrefix(a, "--") && len(a) > 2:
-			v = strings.TrimPrefix(a[2:], "=")
+		case len(a) > 1 && a[0] == '-' && a[1] != '-':
+			// A shorthand cluster: pflag reads bool letters (`-A`, `-w`, ...)
+			// until the first value-taking one, so `-Ao x`, `-Aox` and `-wo=x`
+			// all set -o. -p is read past too (a bool for logs).
+			val, ok := clusteredShortValue(a, 'o')
+			if !ok {
+				continue
+			}
+			if val == "" && i+1 < len(args) {
+				val = args[i+1]
+			}
+			v = val
 		default:
 			continue
 		}
@@ -198,6 +208,23 @@ func checkOutputFormats(args []string) error {
 		}
 	}
 	return nil
+}
+
+// clusteredShortValue returns the value a single-dash token gives the
+// shorthand flag, and whether the token sets it: "" when the value is the
+// next argument.
+func clusteredShortValue(a string, flag byte) (string, bool) {
+	for i := 1; i < len(a); i++ {
+		switch {
+		case a[i] == flag:
+			return strings.TrimPrefix(a[i+1:], "="), true
+		case a[i] == '=':
+			return "", false
+		case !boolShorthands[a[i]] && a[i] != 'p':
+			return "", false
+		}
+	}
+	return "", false
 }
 
 // mountedSecretPathIn returns the mounted-secret path an argument names, or "".

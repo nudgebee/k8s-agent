@@ -418,6 +418,28 @@ runner:
         - servicemonitors
         - thanosrulers
   customClusterRoleRules: []
+  # Scoped identities for automation kubectl steps. Each entry creates the
+  # ServiceAccount <release>-scoped-<name> with only the rules listed here; a
+  # step that names the identity runs its kubectl command as that account, so
+  # the API server allows nothing else. Needs splitIdentities. Works whether
+  # or not changes.enabled is on; under readOnly only get, list and watch are
+  # accepted. Every namespace in namespaceRules must exist. The scoped kubectl
+  # action accepts read verbs plus scale, rollout, annotate, label, delete,
+  # cordon, uncordon, drain, patch and set image|resources|env, never reads
+  # local files, and needs a request signed by the relay.
+  #   scopedIdentities:
+  #     - name: shop-restarter
+  #       namespaceRules:
+  #         shop:
+  #           - apiGroups: ["apps"]
+  #             resources: ["deployments"]
+  #             verbs: ["get", "list", "patch"]
+  #     - name: node-reader
+  #       clusterRules:
+  #         - apiGroups: [""]
+  #           resources: ["nodes"]
+  #           verbs: ["get", "list"]
+  scopedIdentities: []
   imagePullSecrets: []
   # Extra volumes on the runner pod. The common use is trusting a private CA
   # when the collector/relay serve internally-issued certificates: mount the CA

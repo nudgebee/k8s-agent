@@ -41,6 +41,19 @@
             "enabled": { "type": "boolean", "description": "Create the writer identity (remediation, rightsizing apply, kubectl writes)." }
           }
         },
+        "scopedIdentities": {
+          "type": "array",
+          "description": "Service accounts that automation kubectl steps can run as, each with only the rules listed.",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$" },
+              "clusterRules": { "type": "array", "items": { "type": "object" } },
+              "namespaceRules": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "object" } } }
+            }
+          }
+        },
         "scriptPods": {
           "type": "object",
           "properties": {

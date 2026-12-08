@@ -710,6 +710,52 @@ jobs:
             --set runner.readOnly=true --set runner.helmReleaseDiscovery=true --set runner.scannerAutoCopyPullSecrets=true
           echo 'ok: no Secrets access outside the two opt-ins'
 
+      # runner.scopedIdentities: each entry renders its own ServiceAccount and
+      # only the rules it lists, the runner may mint its token, and bad input
+      # fails the render (readOnly with a write verb, reserved or duplicate
+      # names, no split identities).
+      - name: Assert runner.scopedIdentities
+        run: |
+          fail() { echo "$1"; exit 1; }
+          render() { helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "$@"; }
+          cat > /tmp/scoped.yaml <<'EOF'
+          runner:
+            scopedIdentities:
+              - name: ns-a-reader
+                namespaceRules:
+                  ns-a:
+                    - apiGroups: [""]
+                      resources: ["pods"]
+                      verbs: ["get", "list"]
+              - name: scaler
+                clusterRules:
+                  - apiGroups: ["apps"]
+                    resources: ["deployments/scale"]
+                    verbs: ["get", "patch"]
+          EOF
+          out="$(render -f /tmp/scoped.yaml)" || fail "scoped: render failed"
+          got="$(printf '%s\n' "$out" | yq -N 'select(.metadata.labels."app.kubernetes.io/component" == "scoped-identity") | [.kind, (.metadata.namespace // "-"), .metadata.name] | join(" ")' | grep . | sort | tr '\n' ';')"
+          want="ClusterRole - nudgebee-agent-scoped-scaler;ClusterRoleBinding - nudgebee-agent-scoped-scaler;Role ns-a nudgebee-agent-scoped-ns-a-reader;RoleBinding ns-a nudgebee-agent-scoped-ns-a-reader;ServiceAccount nudgebee-agent nudgebee-agent-scoped-ns-a-reader;ServiceAccount nudgebee-agent nudgebee-agent-scoped-scaler;"
+          [ "$got" = "$want" ] || fail "scoped objects: got [$got], want [$want]"
+          tokens="$(printf '%s\n' "$out" | yq -N 'select(.kind == "Role" and .metadata.name == "nudgebee-agent-runner-identity-tokens") | .rules[0].resourceNames | join(",")')"
+          case "$tokens" in *nudgebee-agent-scoped-ns-a-reader,nudgebee-agent-scoped-scaler) ;; *) fail "token Role: [$tokens]";; esac
+          env="$(printf '%s\n' "$out" | yq -N 'select(.kind == "Deployment" and .metadata.name == "nudgebee-agent-runner") | .spec.template.spec.containers[0].env[] | select(.name == "RUNNER_SCOPED_IDENTITIES") | .value')"
+          [ "$env" = "ns-a-reader=nudgebee-agent-scoped-ns-a-reader,scaler=nudgebee-agent-scoped-scaler" ] || fail "RUNNER_SCOPED_IDENTITIES: [$env]"
+          [ -z "$(render | grep -E 'RUNNER_SCOPED_IDENTITIES|scoped-kubectl')" ] || fail "default: scoped env or volume rendered"
+          expect_fail() { # <message-part> <helm-args...>
+            want="$1"; shift
+            if out="$(render "$@" 2>&1)"; then fail "helm template $*: rendered, expected [$want]"; fi
+            grep -q -- "$want" <<<"$out" || fail "helm template $*: [$out], expected [$want]"
+          }
+          expect_fail 'grants "patch"' -f /tmp/scoped.yaml --set runner.readOnly=true
+          expect_fail 'needs runner.splitIdentities' -f /tmp/scoped.yaml --set runner.splitIdentities=false
+          expect_fail 'is reserved' --set 'runner.scopedIdentities[0].name=writer' --set 'runner.scopedIdentities[0].clusterRules[0].verbs[0]=get'
+          expect_fail 'declared twice' -f /tmp/scoped.yaml --set 'runner.scopedIdentities[2].name=scaler' --set 'runner.scopedIdentities[2].clusterRules[0].verbs[0]=get'
+          expect_fail 'give clusterRules or namespaceRules' --set 'runner.scopedIdentities[0].name=empty'
+          render -f /tmp/scoped.yaml --set runner.readOnly=true --set 'runner.scopedIdentities[1].clusterRules[0].verbs={get,list}' >/dev/null \
+            || fail "readOnly with read verbs: render failed"
+          echo 'ok: scoped identities render, and bad input fails the render'
+
       - name: Install kubeconform
         run: |
           curl -sSLo /tmp/kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz

@@ -252,11 +252,30 @@ func (k *KubectlExecutor) RunAs(ctx context.Context, command, outputEncoding, id
 		return nil, err
 	}
 
-	bin := k.BinaryPath
-	if bin == "" {
-		bin = "kubectl"
+	return runSegments(ctx, kubectlBinary(k.BinaryPath), segments, cmdout.New(outputEncoding), k.prepareSegment)
+}
+
+func kubectlBinary(path string) string {
+	if path == "" {
+		return "kubectl"
 	}
-	return k.runSegments(ctx, bin, segments, cmdout.New(outputEncoding))
+	return path
+}
+
+// prepareSegment gives a segment its identity's kubeconfig when the executor
+// has per-command credentials. Never run a segment without its own
+// kubeconfig: falling back to the process credential would run it as the
+// runner.
+func (k *KubectlExecutor) prepareSegment(seg cmdSegment, cmd *exec.Cmd) (func(), error) {
+	if k.Credentials == nil {
+		return func() {}, nil
+	}
+	path, done, err := k.Credentials.kubeconfig(seg.identity)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Env = envWithKubeconfig(path)
+	return done, nil
 }
 
 // parse splits command into its chained segments and validates every one
@@ -441,7 +460,10 @@ func execResult(stdout *cmdout.Output, stderr *strings.Builder, exitCode int, ru
 // aggregates their output. exit_code is the status of the last command that
 // actually ran (skipped segments carry the prior status forward, as in a shell).
 // A cancelled or timed-out context stops the chain and propagates its error.
-func (k *KubectlExecutor) runSegments(ctx context.Context, bin string, segments []cmdSegment, stdout *cmdout.Output) (map[string]any, error) {
+// prepare sets up each segment's command (credential, environment, working
+// directory) and returns its cleanup; an error stops the chain before that
+// segment runs.
+func runSegments(ctx context.Context, bin string, segments []cmdSegment, stdout *cmdout.Output, prepare func(cmdSegment, *exec.Cmd) (func(), error)) (map[string]any, error) {
 	// strings.Builder, not bytes.Buffer: String() hands its buffer over without
 	// copying it, and command output can be hundreds of MB.
 	var stderr strings.Builder
@@ -460,16 +482,9 @@ func (k *KubectlExecutor) runSegments(ctx context.Context, bin string, segments 
 		cmd := exec.CommandContext(ctx, bin, seg.args...) //nolint:gosec // verb-allowlist enforced per segment
 		cmd.Stdout = stdout
 		cmd.Stderr = &stderr
-		cleanup := func() {}
-		if k.Credentials != nil {
-			// Never run a segment without its own kubeconfig: falling back to
-			// the process credential would run it as the runner.
-			path, done, err := k.Credentials.kubeconfig(seg.identity)
-			if err != nil {
-				return execResult(stdout, &stderr, exitCode, err)
-			}
-			cleanup = done
-			cmd.Env = envWithKubeconfig(path)
+		cleanup, err := prepare(seg, cmd)
+		if err != nil {
+			return execResult(stdout, &stderr, exitCode, err)
 		}
 		runErr := cmd.Run()
 		cleanup()
