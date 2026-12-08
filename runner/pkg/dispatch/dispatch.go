@@ -181,11 +181,12 @@ func (d *Dispatcher) HandleTrusted(ctx context.Context, actionName string, param
 	case errors.As(err, &failure):
 		// The task poller has no status to send: it reports the body, whose own
 		// `success` says the action failed.
-		logger.Warn("trusted task: action failed", "status", failure.Status, "err", failure.Message, "elapsed", elapsed)
+		status, body := failure.reply()
+		logger.Warn("trusted task: action failed", "status", status, "err", failure.Message, "elapsed", elapsed)
 		if d.metrics != nil {
 			d.metrics.OnAction(actionName, "error")
 		}
-		return failure.Body, true, nil
+		return body, true, nil
 	case errors.Is(err, context.DeadlineExceeded):
 		logger.Error("trusted task: timeout", "elapsed", elapsed)
 		if d.metrics != nil {
@@ -385,8 +386,9 @@ func (d *Dispatcher) Handle(ctx context.Context, msg []byte, send relay.SendFunc
 	var failure *Failure
 	switch {
 	case errors.As(err, &failure):
-		logger.Warn("dispatch: action failed", "status", failure.Status, "err", failure.Message, "elapsed", elapsed)
-		d.respond(send, raw.RequestID, failure.Status, failure.Body)
+		status, body := failure.reply()
+		logger.Warn("dispatch: action failed", "status", status, "err", failure.Message, "elapsed", elapsed)
+		d.respond(send, raw.RequestID, status, body)
 		if d.metrics != nil {
 			d.metrics.OnAction(actionName, "error")
 		}

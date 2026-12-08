@@ -19,15 +19,21 @@ type Failure struct {
 func (f *Failure) Error() string { return f.Message }
 
 // Fail returns a Failure. message is for the agent's log; the reply is body.
-// A status outside 400–599 is sent as 500, and a nil body as
-// {"success": false, "error": message}: a failure must never read as success,
-// and the task poller writes into the body it gets.
 func Fail(status int, message string, body map[string]any) error {
+	return &Failure{Status: status, Message: message, Body: body}
+}
+
+// reply is the status and body the dispatcher sends for f. A failure must
+// never read as a success, and the task poller writes into the body it gets:
+// a status outside 400–599 is sent as 500, and a nil body as
+// {"success": false, "error": <message>}.
+func (f *Failure) reply() (int, map[string]any) {
+	status, body := f.Status, f.Body
 	if status < 400 || status > 599 {
 		status = http.StatusInternalServerError
 	}
 	if body == nil {
-		body = map[string]any{"success": false, "error": message}
+		body = map[string]any{"success": false, "error": f.Message}
 	}
-	return &Failure{Status: status, Message: message, Body: body}
+	return status, body
 }

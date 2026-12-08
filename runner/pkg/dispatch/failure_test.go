@@ -2,7 +2,6 @@ package dispatch
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -71,17 +70,29 @@ func TestHandleTrusted_FailureReturnsItsBody(t *testing.T) {
 	}
 }
 
-// A failure never reads as a success: a status below 400 is sent as 500, and a
-// nil body becomes one that says it failed (the task poller writes into it).
-func TestFail_GuardsStatusAndBody(t *testing.T) {
-	var f *Failure
-	if !errors.As(Fail(200, "broken", nil), &f) {
-		t.Fatal("Fail did not return a *Failure")
+// A failure never reads as a success, even one built without Fail: a status
+// below 400 is sent as 500, and a nil body becomes one that says it failed
+// (the task poller writes into it).
+func TestDispatch_FailureGuardsStatusAndBody(t *testing.T) {
+	d := New(Config{}, nil, map[string]Handler{
+		"bare": SimpleHandler(func(map[string]any) (any, error) {
+			return nil, &Failure{Status: 200, Message: "broken"}
+		}),
+	})
+	want := map[string]any{"success": false, "error": "broken"}
+
+	cap := &captureSend{}
+	d.Handle(context.Background(), envelope(t, "bare", "req-f4", nil), cap.send)
+	r := cap.only(t)
+	if r.StatusCode != 500 {
+		t.Errorf("status = %d; want 500", r.StatusCode)
 	}
-	if f.Status != 500 {
-		t.Errorf("status = %d; want 500", f.Status)
+	if !reflect.DeepEqual(r.Data, want) {
+		t.Errorf("data = %v; want %v", r.Data, want)
 	}
-	if want := map[string]any{"success": false, "error": "broken"}; !reflect.DeepEqual(f.Body, want) {
-		t.Errorf("body = %v; want %v", f.Body, want)
+
+	data, ok, err := d.HandleTrusted(context.Background(), "bare", nil, false)
+	if !ok || err != nil || !reflect.DeepEqual(data, want) {
+		t.Errorf("trusted: data=%v ok=%v err=%v; want %v", data, ok, err, want)
 	}
 }
