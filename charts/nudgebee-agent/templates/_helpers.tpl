@@ -411,11 +411,18 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     {{- /*
     query_data reads through the read-only user templates/clickhouse-reader-users.yaml
     creates, which exists only where the bundled ClickHouse mounts it: not when an
-    operator points CLICKHOUSE_HOST elsewhere.
+    operator points CLICKHOUSE_HOST elsewhere. The runner queues the user's queries
+    past its concurrency cap, which ClickHouse would refuse.
     */}}
     {{- if and (include "nudgebee-agent.clickhouseReader" .) (not (has "CLICKHOUSE_HOST" $envVarNames)) (not (has "CLICKHOUSE_READER_USER" $envVarNames)) }}
     - name: CLICKHOUSE_READER_USER
       value: nudgebee_reader
+    {{- with .Values.clickhouse.reader.maxConcurrentQueries }}
+    {{- if not (has "CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES" $envVarNames) }}
+    - name: CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES
+      value: {{ int64 . | quote }}
+    {{- end }}
+    {{- end }}
     {{- end }}
     {{- /* Reported as clickhouseLogsCollected; set only by the switch. */}}
     {{- if eq $logsCollection "node-agent" }}

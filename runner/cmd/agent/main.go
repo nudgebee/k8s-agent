@@ -578,18 +578,24 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// query_data runs SQL the backend sends, LLM-written log queries included, so
 	// it goes through the read-only user with query limits when the chart
 	// provides one. Schema changes, the trace enricher and the service map keep
-	// the admin client.
+	// the admin client. The reader's queries past its concurrency cap wait here
+	// for a free slot rather than being refused by ClickHouse. A query that has
+	// waited readerQueueWait gives up, so a queue that isn't moving doesn't hold
+	// its action's dispatcher slot for the whole task timeout.
 	queryCh := ch
 	if ch != nil && cfg.ClickHouseReaderUser != "" {
 		queryCh = chclient.New(chclient.Config{
-			Host:       cfg.ClickHouseHost,
-			Port:       cfg.ClickHousePort,
-			User:       cfg.ClickHouseReaderUser,
-			Password:   cfg.ClickHousePassword,
-			Database:   cfg.ClickHouseDB,
-			SSLEnabled: cfg.ClickHouseSSL,
+			Host:          cfg.ClickHouseHost,
+			Port:          cfg.ClickHousePort,
+			User:          cfg.ClickHouseReaderUser,
+			Password:      cfg.ClickHousePassword,
+			Database:      cfg.ClickHouseDB,
+			SSLEnabled:    cfg.ClickHouseSSL,
+			MaxConcurrent: cfg.ClickHouseReaderMaxConcurrentQueries,
+			MaxQueueWait:  readerQueueWait,
 		})
-		logger.Info("query_data uses the read-only ClickHouse user", "user", cfg.ClickHouseReaderUser)
+		logger.Info("query_data uses the read-only ClickHouse user", "user", cfg.ClickHouseReaderUser,
+			"max_concurrent_queries", cfg.ClickHouseReaderMaxConcurrentQueries)
 	}
 	handlers["query_data"] = enrichers.QueryData(queryCh)
 	lightActions["query_data"] = struct{}{}
@@ -1426,7 +1432,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				logsProvider, logsURL, logsOK, logsErr, logCfg := probeLogsProvider(probeCtx, cfg)
 				as := telemetry.DetectAutoScaler(probeCtx, rd.Typed, providerInfo.Provider, logger)
 				clickhouseStatus, clickhouseErr := probeClickhouse(probeCtx, probeClient, clickhouseHost, clickhousePort)
-				chLogsPresent, chLogsErr, chLogsTable := clickhouseLogsStatus(probeCtx, queryCh, cfg.ClickHouseLogsDatabase, cfg.ClickHouseLogsTable)
+				// The admin client, not query_data's: see clickhouseLogsStatus.
+				chLogsPresent, chLogsErr, chLogsTable := clickhouseLogsStatus(probeCtx, ch, cfg.ClickHouseLogsDatabase, cfg.ClickHouseLogsTable)
 				promConnected, promErr := prometheusConnected(probeCtx, promClient, logger)
 				return telemetry.Datasources{
 					PrometheusURL:              promClient.URL(),
@@ -1796,11 +1803,22 @@ func probeClickhouse(ctx context.Context, c *http.Client, host, port string) (bo
 	return true, ""
 }
 
+// readerQueueWait is how long a query_data query waits for one of the reader
+// user's query slots. It is the ClickHouse client's HTTP timeout: every query
+// that held a slot when the wait began has ended by then, so a query still
+// without one is behind more than a full round of queries.
+const readerQueueWait = 60 * time.Second
+
 // clickhouseLogsStatus is the ClickHouse logs health the agent reports beside
 // its logs provider: ClickHouse answers and database.table, where logs are
-// written, is present. It reads system.tables through the query_data client,
-// never the logs, so it does not say whether logs are arriving. checked is the
-// `database.table` looked at, empty without a client.
+// written, is present. It reads system.tables, never the logs, so it does not
+// say whether logs are arriving. checked is the `database.table` looked at,
+// empty without a client.
+//
+// Pass the admin client. As the read-only user the check counts against that
+// user's query and memory caps and, through query_data's client, waits in its
+// queue: a burst of wide searches would then report the logs table as missing
+// for as long as it lasts.
 func clickhouseLogsStatus(ctx context.Context, ch *chclient.Client, database, table string) (present bool, reason, checked string) {
 	if ch == nil {
 		return false, "ClickHouse is not configured (CLICKHOUSE_HOST is empty or CLICKHOUSE_ENABLED is false)", ""

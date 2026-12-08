@@ -360,6 +360,16 @@ func TestFromEnv_ClickHouseReaderUser(t *testing.T) {
 	if c.ClickHouseReaderUser != "nudgebee_reader" {
 		t.Errorf("ClickHouseReaderUser = %q; want nudgebee_reader", c.ClickHouseReaderUser)
 	}
+	if c.ClickHouseReaderMaxConcurrentQueries != 0 {
+		t.Errorf("ClickHouseReaderMaxConcurrentQueries = %d with CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES unset", c.ClickHouseReaderMaxConcurrentQueries)
+	}
+	t.Setenv("CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES", "8")
+	if c, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if c.ClickHouseReaderMaxConcurrentQueries != 8 {
+		t.Errorf("ClickHouseReaderMaxConcurrentQueries = %d; want 8", c.ClickHouseReaderMaxConcurrentQueries)
+	}
 }
 
 // Off unless the chart's logs.collection switch sets it.

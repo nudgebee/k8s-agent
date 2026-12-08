@@ -30,6 +30,12 @@ type Client struct {
 	Password string
 	Database string
 	HTTP     *http.Client
+
+	// slots holds one entry per query in flight when Config.MaxConcurrent is
+	// set; nil means no limit.
+	slots chan struct{}
+	// queueWait is Config.MaxQueueWait.
+	queueWait time.Duration
 }
 
 // Config carries the env-derived settings.
@@ -40,6 +46,15 @@ type Config struct {
 	Password   string // CLICKHOUSE_PASSWORD
 	Database   string // CLICKHOUSE_DB (default "default")
 	SSLEnabled bool   // CLICKHOUSE_SSL_ENABLED
+	// MaxConcurrent is how many queries this client runs at once; the next one
+	// waits for a free slot until its context ends. Set it to the user's
+	// max_concurrent_queries_for_user, which ClickHouse enforces by refusing
+	// the query instead. 0 means no limit.
+	MaxConcurrent int
+	// MaxQueueWait is the longest a query waits for a free slot before it
+	// fails, so a caller isn't held for its whole timeout behind a queue that
+	// isn't moving. 0 means until its context ends.
+	MaxQueueWait time.Duration
 }
 
 // New builds a Client from Config. Returns nil if Host is empty so callers
@@ -63,12 +78,46 @@ func New(cfg Config) *Client {
 	if db == "" {
 		db = "default"
 	}
-	return &Client{
+	c := &Client{
 		BaseURL:  fmt.Sprintf("%s://%s:%d", scheme, host, port),
 		User:     cfg.User,
 		Password: cfg.Password,
 		Database: db,
 		HTTP:     &http.Client{Timeout: 60 * time.Second},
+	}
+	if cfg.MaxConcurrent > 0 {
+		c.slots = make(chan struct{}, cfg.MaxConcurrent)
+		c.queueWait = cfg.MaxQueueWait
+	}
+	return c
+}
+
+// acquire takes a query slot, waiting for one until ctx ends or queueWait has
+// passed. The caller releases it by receiving from c.slots.
+func (c *Client) acquire(ctx context.Context) error {
+	// With a free slot and an ended context a select picks either, so look at
+	// the context first: a request that is already dead takes no slot.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("clickhouse: query not started: %w", err)
+	}
+	select {
+	case c.slots <- struct{}{}:
+		return nil
+	default:
+	}
+	var waited <-chan time.Time
+	if c.queueWait > 0 {
+		t := time.NewTimer(c.queueWait)
+		defer t.Stop()
+		waited = t.C
+	}
+	select {
+	case c.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("clickhouse: no free query slot (all %d in use): %w", cap(c.slots), ctx.Err())
+	case <-waited:
+		return fmt.Errorf("clickhouse: no free query slot (all %d in use) after waiting %s", cap(c.slots), c.queueWait)
 	}
 }
 
@@ -122,6 +171,13 @@ func (c *Client) Query(ctx context.Context, query string, values []any) (*QueryR
 	// text, is not a clause.
 	if !trailingFormat.MatchString(q) {
 		q += " FORMAT JSONCompact"
+	}
+
+	if c.slots != nil {
+		if err := c.acquire(ctx); err != nil {
+			return errResult(err.Error()), nil
+		}
+		defer func() { <-c.slots }()
 	}
 
 	v := url.Values{}
