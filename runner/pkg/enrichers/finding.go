@@ -26,6 +26,8 @@ import (
 	"encoding/json"
 
 	"github.com/google/uuid"
+
+	"github.com/nudgebee/nudgebee-agent/pkg/dispatch"
 )
 
 // Block is the shape of one element inside `evidence[0].data` (a JSON-encoded
@@ -152,12 +154,22 @@ func FindingResponse(accountID string, findingID uuid.UUID, blocks ...Block) (ma
 	}, nil
 }
 
-// ErrorResponse returns the legacy error-response shape. Returned by
-// handlers when input is bad or the underlying datasource fails.
+// ErrorResponse returns the legacy error-response shape: the body of a handler's
+// failure (see Fail).
 func ErrorResponse(msg string, code int) map[string]any {
 	return map[string]any{
 		"success":    false,
 		"msg":        msg,
 		"error_code": code,
 	}
+}
+
+// Fail is a handler's failure when input is bad or the underlying datasource
+// fails: the ErrorResponse body plus "error", sent with status code. Readers
+// that act on the status (llm-server, runbook-server) take the message from
+// "error"; readers that act on the body still find "success" and "msg".
+func Fail(msg string, code int) error {
+	body := ErrorResponse(msg, code)
+	body["error"] = msg
+	return dispatch.Fail(code, msg, body)
 }

@@ -52,12 +52,12 @@ func NewLogsEnricher(cs kubernetes.Interface, accountID string) *LogsEnricher {
 // see readLogs.
 func (l *LogsEnricher) Handle(ctx context.Context, params map[string]any) (any, error) {
 	if l.clientset == nil {
-		return ErrorResponse("logs_enricher: kube client unavailable", 503), nil
+		return nil, Fail("logs_enricher: kube client unavailable", 503)
 	}
 	name, _ := params["name"].(string)
 	namespace, _ := params["namespace"].(string)
 	if name == "" || namespace == "" {
-		return ErrorResponse("logs_enricher: name and namespace required", 400), nil
+		return nil, Fail("logs_enricher: name and namespace required", 400)
 	}
 	containerName, _ := params["container_name"].(string)
 	previous, _ := params["previous"].(bool)
@@ -76,7 +76,7 @@ func (l *LogsEnricher) Handle(ctx context.Context, params map[string]any) (any, 
 
 	pod, err := l.resolvePod(ctx, namespace, name)
 	if err != nil {
-		return ErrorResponse(fmt.Sprintf("logs_enricher: %v", err), 404), nil
+		return nil, Fail(fmt.Sprintf("logs_enricher: %v", err), 404)
 	}
 	if containerName == "" {
 		containerName = pickContainer(pod)
@@ -84,7 +84,7 @@ func (l *LogsEnricher) Handle(ctx context.Context, params map[string]any) (any, 
 
 	logs, err := l.readLogs(ctx, pod, containerName, previous, int64(tailLines), sinceTime)
 	if err != nil {
-		return ErrorResponse(fmt.Sprintf("logs_enricher: read logs: %v", err), 502), nil
+		return nil, Fail(fmt.Sprintf("logs_enricher: read logs: %v", err), 502)
 	}
 
 	// Gzip text files (.txt/.log) before sending. The UI's
@@ -93,7 +93,7 @@ func (l *LogsEnricher) Handle(ctx context.Context, params map[string]any) (any, 
 	// extension, so we must change the filename, not just compress.
 	gzLogs, err := gzipBytes(logs)
 	if err != nil {
-		return ErrorResponse(fmt.Sprintf("logs_enricher: gzip logs: %v", err), 500), nil
+		return nil, Fail(fmt.Sprintf("logs_enricher: gzip logs: %v", err), 500)
 	}
 	filename := pod.Name + ".log.gz"
 	block := FileBlock(filename, gzLogs)

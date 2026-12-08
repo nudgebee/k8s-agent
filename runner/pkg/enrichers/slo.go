@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -43,11 +44,11 @@ func (s *SLOEnricher) Handler() dispatch.Handler {
 	return func(ctx context.Context, params map[string]any) (any, error) {
 		reports, err := s.compute(ctx, params)
 		if err != nil {
-			return map[string]any{
+			return nil, dispatch.Fail(http.StatusInternalServerError, err.Error(), map[string]any{
 				"success": false,
 				"data":    []any{},
 				"msg":     err.Error(),
-			}, nil
+			})
 		}
 		return map[string]any{
 			"success": true,

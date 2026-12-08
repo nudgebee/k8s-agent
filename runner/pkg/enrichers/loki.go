@@ -3,6 +3,7 @@ package enrichers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,7 +27,8 @@ import (
 //     query_grafana_loki_series       → params is a dict of GET params
 //
 //  2. The wire response is `{success, data: <raw JSON or string>}`, NOT a
-//     Finding.
+//     Finding. A failure keeps that shape with success false and is sent with
+//     a failure status (see wrapData).
 type LokiCompat struct {
 	c *loki.Client
 }
@@ -49,7 +51,7 @@ func (l *LokiCompat) Handlers() map[string]dispatch.Handler {
 func (l *LokiCompat) queryLoki(ctx context.Context, params map[string]any) (any, error) {
 	q, _ := params["query"].(string)
 	body, err := l.rawGet(ctx, "/loki/api/v1/query_range?"+strings.TrimPrefix(q, "?"))
-	return wrapData(body, err), nil
+	return wrapData(body, err)
 }
 
 func (l *LokiCompat) queryLokiLabels(ctx context.Context, params map[string]any) (any, error) {
@@ -59,24 +61,24 @@ func (l *LokiCompat) queryLokiLabels(ctx context.Context, params map[string]any)
 		path += "?" + strings.TrimPrefix(q, "?")
 	}
 	body, err := l.rawGet(ctx, path)
-	return wrapData(body, err), nil
+	return wrapData(body, err)
 }
 
 func (l *LokiCompat) queryLokiLabelValues(ctx context.Context, params map[string]any) (any, error) {
 	label, _ := params["label"].(string)
 	q, _ := params["query"].(string)
 	if label == "" {
-		return map[string]any{
+		return nil, dispatch.Fail(http.StatusBadRequest, "label is required", map[string]any{
 			"success": false,
 			"data":    map[string]any{"error": "label is required"},
-		}, nil
+		})
 	}
 	path := "/loki/api/v1/label/" + url.PathEscape(label) + "/values"
 	if q != "" {
 		path += "?" + strings.TrimPrefix(q, "?")
 	}
 	body, err := l.rawGet(ctx, path)
-	return wrapData(body, err), nil
+	return wrapData(body, err)
 }
 
 func (l *LokiCompat) queryLokiSeries(ctx context.Context, params map[string]any) (any, error) {
@@ -102,8 +104,17 @@ func (l *LokiCompat) queryLokiSeries(ctx context.Context, params map[string]any)
 		path += "?" + enc
 	}
 	body, err := l.rawGet(ctx, path)
-	return wrapData(body, err), nil
+	return wrapData(body, err)
 }
+
+// errLokiNotConfigured: the agent has no Loki URL.
+var errLokiNotConfigured = errors.New("loki: not configured")
+
+// lokiRefused is Loki answering with an error status; rawGet returns Loki's
+// body (its reason) beside it.
+type lokiRefused struct{ status int }
+
+func (e *lokiRefused) Error() string { return fmt.Sprintf("loki answered %d", e.status) }
 
 // rawGet talks to Loki via the existing client's BaseURL + ExtraHeaders, but
 // without the `loki.Client` wrappers' typed-param handling. We need raw bytes
@@ -111,7 +122,7 @@ func (l *LokiCompat) queryLokiSeries(ctx context.Context, params map[string]any)
 // api-server caller passes either through as-is.
 func (l *LokiCompat) rawGet(ctx context.Context, path string) ([]byte, error) {
 	if l.c == nil || l.c.BaseURL == "" {
-		return nil, fmt.Errorf("loki: not configured")
+		return nil, errLokiNotConfigured
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.c.BaseURL+path, nil)
 	if err != nil {
@@ -137,29 +148,51 @@ func (l *LokiCompat) rawGet(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		// Loki returns the body as text on non-200. We surface as
-		// `data: "<raw text>"` rather than an error so the wire shape stays
-		// uniform.
-		return body, nil
+		// Loki returns its reason as the body, usually text.
+		return body, &lokiRefused{status: resp.StatusCode}
 	}
 	return body, nil
 }
 
 // wrapData mirrors the backend's response shape — `data` is the parsed JSON
 // when the body is valid JSON, or a string when Loki returned plain text.
-func wrapData(body []byte, err error) map[string]any {
-	if err != nil {
-		return map[string]any{
+//
+// A failure keeps the shape, with success false, and is sent with a failure
+// status: 502 with Loki's own body when Loki refused the query, 504 when the
+// call ran out of time, 503 when Loki is not configured, 502 for any other
+// transport error, with the error in data.error.
+func wrapData(body []byte, err error) (any, error) {
+	var refused *lokiRefused
+	switch {
+	case errors.As(err, &refused):
+		return nil, dispatch.Fail(http.StatusBadGateway, refused.Error(), map[string]any{
+			"success": false,
+			"data":    lokiData(body),
+		})
+	case err != nil:
+		status := http.StatusBadGateway
+		if errors.Is(err, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		} else if errors.Is(err, errLokiNotConfigured) {
+			status = http.StatusServiceUnavailable
+		}
+		return nil, dispatch.Fail(status, err.Error(), map[string]any{
 			"success": false,
 			"data":    map[string]any{"error": err.Error()},
-		}
+		})
 	}
+	return map[string]any{"success": true, "data": lokiData(body)}, nil
+}
+
+// lokiData is Loki's body as reply data: parsed JSON, the text when it is not
+// JSON, nil when empty.
+func lokiData(body []byte) any {
 	if len(body) == 0 {
-		return map[string]any{"success": true, "data": nil}
+		return nil
 	}
 	var parsed any
 	if json.Unmarshal(body, &parsed) == nil {
-		return map[string]any{"success": true, "data": parsed}
+		return parsed
 	}
-	return map[string]any{"success": true, "data": string(body)}
+	return string(body)
 }

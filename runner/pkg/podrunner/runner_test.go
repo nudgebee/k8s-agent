@@ -13,6 +13,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/nudgebee/nudgebee-agent/pkg/dispatch"
 )
 
 // newTestRunner builds a Runner against a fake clientset. The reactor pre-
@@ -79,17 +81,29 @@ func extractResponseDict(t *testing.T, out any) map[string]any {
 	return dict
 }
 
+// refusal returns the *dispatch.Failure Handle returned, and fails the test
+// when it returned anything else.
+func refusal(t *testing.T, out any, err error) *dispatch.Failure {
+	t.Helper()
+	var f *dispatch.Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("got reply %v, error %v; want a *dispatch.Failure", out, err)
+		return nil
+	}
+	if out != nil {
+		t.Errorf("reply = %v beside a failure; want nil", out)
+	}
+	return f
+}
+
 func TestHandle_RejectsMissingImage(t *testing.T) {
 	r, _ := newTestRunner(nil)
 	out, err := r.Handle(context.Background(), map[string]any{
 		"command": "echo hi",
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m, _ := out.(map[string]any)
-	if success, _ := m["success"].(bool); success {
-		t.Errorf("expected success=false for missing image, got %v", m)
+	f := refusal(t, out, err)
+	if f.Status != 400 || f.Body["success"] != false {
+		t.Errorf("failure = %d %v; want 400 with success=false for missing image", f.Status, f.Body)
 	}
 }
 
@@ -98,12 +112,9 @@ func TestHandle_RejectsMissingCommand(t *testing.T) {
 	out, err := r.Handle(context.Background(), map[string]any{
 		"image": "busybox",
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m, _ := out.(map[string]any)
-	if success, _ := m["success"].(bool); success {
-		t.Errorf("expected success=false for missing command, got %v", m)
+	f := refusal(t, out, err)
+	if f.Status != 400 || f.Body["success"] != false {
+		t.Errorf("failure = %d %v; want 400 with success=false for missing command", f.Status, f.Body)
 	}
 }
 

@@ -368,7 +368,15 @@ func everyWindow(v float64) map[int]float64 {
 
 func runSLO(t *testing.T, p *sloProm, window int) map[string]any {
 	t.Helper()
-	resp, err := (&SLOEnricher{q: p}).Handler()(context.Background(), map[string]any{
+	resp, err := runSLOHandler(p, window)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.(map[string]any)
+}
+
+func runSLOHandler(p *sloProm, window int) (any, error) {
+	return (&SLOEnricher{q: p}).Handler()(context.Background(), map[string]any{
 		"slo_config": map[string]any{
 			"name":        "availability",
 			"goal":        testGoal,
@@ -378,10 +386,6 @@ func runSLO(t *testing.T, p *sloProm, window int) map[string]any {
 			"window":      window,
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resp.(map[string]any)
 }
 
 func onlyReport(t *testing.T, resp map[string]any) map[string]any {
@@ -465,7 +469,12 @@ func TestSLOGenerator_BurnQueryFailureKeepsSingleWindowVerdict(t *testing.T) {
 // reporting an SLI computed without that series.
 func TestSLOGenerator_ReportQueryFailureFailsRun(t *testing.T) {
 	p := &sloProm{good: everyWindow(999), bad: everyWindow(1), fail: map[string]bool{"bad/3600": true}}
-	resp := runSLO(t, p, 3600)
+	reply, err := runSLOHandler(p, 3600)
+	f := failure(t, reply, err)
+	if f.Status != 500 {
+		t.Errorf("status = %d; want 500", f.Status)
+	}
+	resp := f.Body
 	if resp["success"] != false {
 		t.Fatalf("success = %v; want false: %+v", resp["success"], resp)
 	}
