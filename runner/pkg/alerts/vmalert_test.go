@@ -89,6 +89,79 @@ func TestVMAlertEpisodes(t *testing.T) {
 	}
 }
 
+// vmalert down past the idle limit resends the old startsAt. The firing after
+// the gap must not carry the old event's ID, which hashes the same.
+func TestVMAlertEpisodes_IdleSameStartsAt(t *testing.T) {
+	b := &Builder{AccountID: "acc"}
+	ep := newVMAlertEpisodes()
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	first := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", "2026-12-09T10:02:00Z"), t0)
+	gap := t0.Add(vmalertEpisodeIdle + time.Minute)
+	after := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", gap.Add(2*time.Minute).Format(time.RFC3339)), gap)
+	if after.Finding.ID == first.Finding.ID {
+		t.Fatal("firing after the idle limit reused the old event's id")
+	}
+	resend := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", gap.Add(3*time.Minute).Format(time.RFC3339)), gap.Add(30*time.Second))
+	if resend.Finding.ID != after.Finding.ID {
+		t.Error("re-send after the gap did not keep the new event's id")
+	}
+}
+
+// A resolve the runner has no firing for (it restarted) gets the hashed ID of
+// its startsAt, the one a restarted runner gives the firing too.
+func TestVMAlertEpisodes_ResolveUnknown(t *testing.T) {
+	b := &Builder{AccountID: "acc"}
+	now := time.Date(2026, 12, 9, 10, 10, 0, 0, time.UTC)
+	firing := buildOne(t, b, newVMAlertEpisodes(), vmAlert("2026-12-09T10:00:00Z", "2026-12-09T10:12:00Z"), now)
+	resolved := buildOne(t, b, newVMAlertEpisodes(), vmAlert("2026-12-09T10:00:00Z", "2026-12-09T10:09:00Z"), now)
+	if resolved.Finding.ID != firing.Finding.ID {
+		t.Errorf("resolve id %s; want the hashed firing id %s", resolved.Finding.ID, firing.Finding.ID)
+	}
+}
+
+// Without a usable startsAt each new occurrence gets a random ID, and a firing
+// after a resolve still gets a new one.
+func TestVMAlertEpisodes_MissingStartsAt(t *testing.T) {
+	b := &Builder{AccountID: "acc"}
+	ep := newVMAlertEpisodes()
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	first := buildOne(t, b, ep, vmAlert("", "2026-12-09T10:02:00Z"), t0)
+	resend := buildOne(t, b, ep, vmAlert("", "2026-12-09T10:02:30Z"), t0.Add(30*time.Second))
+	if resend.Finding.ID != first.Finding.ID {
+		t.Error("re-send without startsAt changed the id")
+	}
+	buildOne(t, b, ep, vmAlert("", "2026-12-09T10:01:00Z"), t0.Add(time.Minute))
+	again := buildOne(t, b, ep, vmAlert("0001-01-01T00:00:00Z", "2026-12-09T10:07:00Z"), t0.Add(5*time.Minute))
+	if again.Finding.ID == first.Finding.ID {
+		t.Error("firing after the resolve reused the resolved event's id")
+	}
+}
+
+// sweep forgets an episode only after vmalertEpisodeMemory.
+func TestVMAlertEpisodes_Sweep(t *testing.T) {
+	ep := newVMAlertEpisodes()
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	ep.open["fp"] = vmalertEpisode{id: "x", lastSeen: t0}
+	ep.sweep(t0.Add(2 * time.Hour))
+	if _, ok := ep.open["fp"]; !ok {
+		t.Fatal("swept an episode inside vmalertEpisodeMemory")
+	}
+	ep.sweep(t0.Add(vmalertEpisodeMemory))
+	if _, ok := ep.open["fp"]; ok {
+		t.Fatal("kept an episode past vmalertEpisodeMemory")
+	}
+}
+
+// A body that is not an array of alerts is an error, not an empty batch.
+func TestFromVMAlert_BadBody(t *testing.T) {
+	b := &Builder{AccountID: "acc"}
+	for _, body := range []string{`{"alerts":[]}`, `not json`} {
+		if _, _, err := b.FromVMAlert([]byte(body), newVMAlertEpisodes(), time.Now()); err == nil {
+			t.Errorf("FromVMAlert(%q): no error", body)
+		}
+	}
+}
+
 // Labels in any order give the same fingerprint, and different labels a
 // different one.
 func TestVMAlertFingerprint(t *testing.T) {

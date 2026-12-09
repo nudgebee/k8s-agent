@@ -23,6 +23,11 @@ import (
 // than this is an outage or a vmalert restart, not a new occurrence.
 const vmalertEpisodeIdle = time.Hour
 
+// vmalertEpisodeMemory is how long an episode's ID is kept after its alert was
+// last sent. It outlasts vmalertEpisodeIdle so that a firing after the idle
+// limit can still be told apart from the event it follows (see findingID).
+const vmalertEpisodeMemory = 24 * time.Hour
+
 // vmalertEpisodes remembers, per alert fingerprint, the finding ID of the
 // event its current firing was reported under.
 //
@@ -53,53 +58,73 @@ func newVMAlertEpisodes() *vmalertEpisodes {
 //
 //   - A firing alert reuses the ID of the fingerprint's open firing, unless that
 //     firing resolved or went unsent for vmalertEpisodeIdle; otherwise it starts
-//     a new one, named by a UUIDv5 of (account, fingerprint, startsAt).
+//     a new one, named by a UUIDv5 of (account, fingerprint, startsAt), so a
+//     restarted runner names a still-firing alert's event the same way.
+//   - A new firing never reuses the ID of the event it follows: the backend
+//     never reopens a closed event, so a firing named after one would go
+//     unseen. When vmalert resends the old startsAt (it was down past the idle
+//     limit) the hash would equal the old ID, and a random ID is used instead.
+//     A random ID is also used when startsAt is missing, as alertFindingID does.
 //   - A resolved alert reuses the ID of the firing it ends, so the resolve names
 //     that event; vmalert repeats the resolve for several minutes, and every
-//     repeat names the same event.
+//     repeat names the same event. A resolve with no remembered firing (the
+//     runner restarted) gets the hashed ID; when that names no event the
+//     collector closes the fingerprint's open event instead.
+//
+// Episodes are updated before the Finding is forwarded, and two requests from
+// vmalert may be handled out of order. vmalert sends at most one request per
+// evaluation, so an out-of-order resolve and firing of one alert is not
+// expected; a failed forward is repaired by vmalert's next re-send, which
+// carries the same ID.
 func (e *vmalertEpisodes) findingID(accountID string, a alertManagerAlert, now time.Time) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	ep, ok := e.open[a.Fingerprint]
-	if ok && now.Sub(ep.lastSeen) >= vmalertEpisodeIdle {
-		ok = false
-	}
+	ep, known := e.open[a.Fingerprint]
+	recent := known && now.Sub(ep.lastSeen) < vmalertEpisodeIdle
 	if a.Status == "resolved" {
-		if !ok {
-			// Nothing remembered (runner restarted): the collector closes the
-			// open event of this fingerprint when the ID names no event.
-			return vmalertHashID(accountID, a)
+		if !recent {
+			if id := vmalertHashID(accountID, a); id != "" {
+				return id
+			}
+			return uuid.NewString()
 		}
 		ep.resolved = true
 		ep.lastSeen = now
 		e.open[a.Fingerprint] = ep
 		return ep.id
 	}
-	if !ok || ep.resolved {
-		ep = vmalertEpisode{id: vmalertHashID(accountID, a)}
+	if !recent || ep.resolved {
+		id := vmalertHashID(accountID, a)
+		if id == "" || (known && id == ep.id) {
+			id = uuid.NewString()
+		}
+		ep = vmalertEpisode{id: id}
 	}
 	ep.lastSeen = now
 	e.open[a.Fingerprint] = ep
 	return ep.id
 }
 
-// sweep forgets episodes unsent for vmalertEpisodeIdle, so the map holds only
-// alerts vmalert is still reporting.
+// sweep forgets episodes unsent for vmalertEpisodeMemory, so the map holds only
+// alerts vmalert reported in the last day.
 func (e *vmalertEpisodes) sweep(now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for fp, ep := range e.open {
-		if now.Sub(ep.lastSeen) >= vmalertEpisodeIdle {
+		if now.Sub(ep.lastSeen) >= vmalertEpisodeMemory {
 			delete(e.open, fp)
 		}
 	}
 }
 
+// vmalertHashID names an occurrence by (account, fingerprint, startsAt), or
+// returns "" when startsAt is missing or unparseable.
 func vmalertHashID(accountID string, a alertManagerAlert) string {
-	start := a.StartsAt
-	if t, err := time.Parse(time.RFC3339, a.StartsAt); err == nil {
-		start = t.UTC().Truncate(time.Second).Format(time.RFC3339)
+	t, err := time.Parse(time.RFC3339, a.StartsAt)
+	if err != nil || t.Year() <= 1 {
+		return ""
 	}
+	start := t.UTC().Truncate(time.Second).Format(time.RFC3339)
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(accountID+"|vmalert|"+a.Fingerprint+"|"+start)).String()
 }
 
@@ -111,6 +136,11 @@ func vmalertHashID(accountID string, a alertManagerAlert) string {
 // re-send is not a resolve: vmalert sends nothing while ClickHouse is
 // unreachable, and treating the silence as a resolve would close the event
 // falsely.
+//
+// This compares vmalert's clock with the runner's. Both run in the same
+// cluster; a runner clock ahead of vmalert's by more than vmalert's lead on a
+// firing alert (four evaluation intervals) would read firing alerts as
+// resolved.
 func vmalertStatus(endsAt string, now time.Time) string {
 	t, err := time.Parse(time.RFC3339, endsAt)
 	if err != nil || t.Year() <= 1 || t.After(now) {
