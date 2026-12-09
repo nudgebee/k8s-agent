@@ -15,6 +15,7 @@
 // don't change at cutover):
 //
 //	POST /api/alerts        — AlertManager webhook (Prometheus alerts)
+//	POST /api/v2/alerts     — vmalert (Alertmanager v2 API), on clusters without Prometheus
 //	POST /api/handle        — kubewatch event watcher (chart's existing target)
 //	POST /api/k8s-events    — alias for /api/handle (future agent-internal watcher)
 //	GET  /healthz           — liveness probe
@@ -52,6 +53,7 @@ type Forwarder struct {
 	Engine TriggerEngine
 
 	builder      *Builder
+	vmEpisodes   *vmalertEpisodes
 	dropped      atomic.Uint64 // forward failures / unparseable input
 	k8sUnmatched atomic.Uint64 // kubewatch events received but no matcher fired
 
@@ -156,6 +158,7 @@ func NewForwarder(backendURL, authSecret, accountID, cluster string, logger *slo
 		HTTP:       &http.Client{Timeout: 10 * time.Second},
 		Logger:     logger,
 		builder:    &Builder{AccountID: accountID, Cluster: cluster},
+		vmEpisodes: newVMAlertEpisodes(),
 	}
 }
 
@@ -165,6 +168,7 @@ func NewForwarder(backendURL, authSecret, accountID, cluster string, logger *slo
 func (f *Forwarder) Mux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/alerts", f.handleAlert)
+	mux.HandleFunc("/api/v2/alerts", f.handleVMAlert)
 	// kubewatch's chart targets `/api/handle`
 	// (k8s-agent/charts/nudgebee-agent/templates/kubewatch-configmap.yaml:13).
 	// `/api/k8s-events` is an alias for any future agent-internal event watcher.
@@ -201,6 +205,38 @@ func (f *Forwarder) handleAlert(w http.ResponseWriter, r *http.Request) {
 		for i := range envelopes {
 			if err := f.forward(context.Background(), &envelopes[i]); err != nil {
 				f.recordDrop("alertmanager", err)
+				continue
+			}
+			f.recordForward()
+		}
+	})
+}
+
+// handleVMAlert receives vmalert's notifications, sent to the Alertmanager v2
+// API path (vmalert appends /api/v2/alerts to its -notifier.url). Like
+// handleAlert it answers 202 at once and forwards in the background. vmalert
+// does not retry a failed send; it re-sends every firing alert on its next
+// evaluation anyway.
+func (f *Forwarder) handleVMAlert(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+	received := time.Now()
+
+	f.spawnForward("vmalert", func() {
+		envelopes, dropped, err := f.builder.FromVMAlert(body, f.vmEpisodes, received)
+		if err != nil {
+			f.recordDrop("vmalert", err)
+			return
+		}
+		if dropped > 0 {
+			f.Logger.Warn("vmalert: dropped alerts that failed to build", "count", dropped)
+		}
+		for i := range envelopes {
+			if err := f.forward(context.Background(), &envelopes[i]); err != nil {
+				f.recordDrop("vmalert", err)
 				continue
 			}
 			f.recordForward()
