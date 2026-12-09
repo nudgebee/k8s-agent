@@ -644,11 +644,15 @@ jobs:
           assert vols["clickhouse-password"]["secret"]["secretName"] == "nudgebee-agent-clickhouse"
           assert runner_env(on).get("VMALERT_ENABLED") == "true"
 
-          # A non-default ClickHouse admin user removes `default`: vmalert must log in as the configured one.
-          _, nb = render("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",
-                         "--set", "clickhouse.auth.username=nb")
-          nb_args = find(nb, "Deployment", "nudgebee-agent-vmalert")["spec"]["template"]["spec"]["containers"][0]["args"]
-          assert "-datasource.basicAuth.username=nb" in nb_args, nb_args
+          # vmalert queries as its own limited ClickHouse user, never the admin.
+          assert "-datasource.basicAuth.username=nudgebee_vmalert" in args, args
+          users = find(on, "ConfigMap", "nudgebee-agent-clickhouse-users")["data"]
+          xml = users["30_vmalert_user.xml"]
+          for want in ("<readonly>2</readonly>", "<enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>",
+                       "<max_memory_usage>300000000</max_memory_usage>", "<max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>",
+                       "<constraints>", "GRANT SELECT, CREATE TEMPORARY TABLE ON *.*", '<password from_env="CLICKHOUSE_ADMIN_PASSWORD"/>'):
+              assert want in xml, want
+          assert "30_vmalert_user.xml" not in find(off, "ConfigMap", "nudgebee-agent-clickhouse-users")["data"], "vmalert user rendered while off"
 
           for args, want in ((("--set", "vmalert.enabled=true"), "clickhouse.timeseries.enabled=true"),
                              (("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",

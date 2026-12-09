@@ -174,4 +174,46 @@ data:
       </profiles>
     </clickhouse>
   {{- end }}
+  {{- if (dig "enabled" false (.Values.vmalert | default dict)) }}
+  {{- $v := .Values.vmalert.clickhouse }}
+  # The user vmalert (templates/vmalert.yaml) evaluates the alert rules as. Its
+  # own limits keep rule queries from taking memory or query slots the
+  # collector's inserts and the runner's reader need, and a query can lower
+  # them but not raise them. The Prometheus query API needs readonly=2 and
+  # CREATE TEMPORARY TABLE (it stages data in temporary tables); with
+  # readonly=1 it refuses every query. Neither lets it write a table.
+  30_vmalert_user.xml: |
+    <clickhouse>
+      <profiles>
+        <nudgebee_vmalert>
+          <readonly>2</readonly>
+          <enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>
+          <max_execution_time>{{ int64 $v.maxExecutionTime }}</max_execution_time>
+          <max_memory_usage>{{ int64 $v.maxMemoryUsage }}</max_memory_usage>
+          <max_memory_usage_for_user>{{ max (int64 $v.maxMemoryUsageForUser) (int64 $v.maxMemoryUsage) }}</max_memory_usage_for_user>
+          <max_concurrent_queries_for_user>{{ int64 $v.maxConcurrentQueries }}</max_concurrent_queries_for_user>
+          <cancel_http_readonly_queries_on_client_close>1</cancel_http_readonly_queries_on_client_close>
+          <constraints>
+            <max_execution_time><min>1</min><max>{{ int64 $v.maxExecutionTime }}</max></max_execution_time>
+            <max_memory_usage><min>1</min><max>{{ int64 $v.maxMemoryUsage }}</max></max_memory_usage>
+            <max_memory_usage_for_user><min>1</min><max>{{ max (int64 $v.maxMemoryUsageForUser) (int64 $v.maxMemoryUsage) }}</max></max_memory_usage_for_user>
+            <max_concurrent_queries_for_user><min>1</min><max>{{ int64 $v.maxConcurrentQueries }}</max></max_concurrent_queries_for_user>
+          </constraints>
+        </nudgebee_vmalert>
+      </profiles>
+      <users>
+        <nudgebee_vmalert>
+          <password from_env="CLICKHOUSE_ADMIN_PASSWORD"/>
+          <profile>nudgebee_vmalert</profile>
+          <quota>default</quota>
+          <grants>
+            <query>GRANT SELECT, CREATE TEMPORARY TABLE ON *.*</query>
+          </grants>
+          <networks>
+            <ip>::/0</ip>
+          </networks>
+        </nudgebee_vmalert>
+      </users>
+    </clickhouse>
+  {{- end }}
 {{- end }}

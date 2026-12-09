@@ -1187,6 +1187,16 @@ vmalert:
   configCheckInterval: 30s
   # More vmalert flags, e.g. ["-loggerLevel=WARN"].
   extraArgs: []
+  # Limits of the ClickHouse user vmalert queries as (nudgebee_vmalert), so
+  # rule queries can't take the memory or query slots the collector's inserts
+  # and the runner need. A rule whose query passes them fails to evaluate
+  # rather than slowing ClickHouse. Sized for the default 2000Mi ClickHouse,
+  # next to clickhouse.reader's caps: raise them with the pod's limit.
+  clickhouse:
+    maxMemoryUsage: 300000000         # bytes per query
+    maxMemoryUsageForUser: 400000000  # bytes for all of vmalert's queries at once
+    maxConcurrentQueries: 4
+    maxExecutionTime: 25              # seconds; below evaluationInterval
   resources:
     requests:
       cpu: 20m
