@@ -818,11 +818,19 @@ opentelemetry-collector:
     processors:
       probabilistic_sampler:
         sampling_percentage: 10
+      # Drops spans from kube-system and the agent's own namespace, as
+      # filter/drop_log_namespaces does for logs. SDK spans carry the namespace
+      # in the resource (k8s.namespace.name); node-agent spans only in the
+      # resource's container.id, /k8s/<namespace>/<pod>/<container>
+      # (/k8s-cronjob/ for CronJob pods). An override replaces the whole list.
+      # The subchart fills in {{ .Release.Namespace }}.
       filter/drop_namespaces:
         error_mode: ignore
         traces:
           span:
-            - attributes["k8s.namespace.name"] == "kube-system"
+            - resource.attributes["k8s.namespace.name"] == "kube-system"
+            - resource.attributes["k8s.namespace.name"] == "{{ .Release.Namespace }}"
+            - IsMatch(resource.attributes["container.id"], "^/k8s(-cronjob)?/(kube-system|{{ .Release.Namespace }})/")
       # Drops container logs (logs.collection=node-agent) from kube-system and the
       # agent's own namespace before ClickHouse, whose disk they share with traces.
       # An override replaces the whole list. The subchart fills in
@@ -833,25 +841,17 @@ opentelemetry-collector:
           log_record:
             - resource.attributes["k8s.namespace.name"] == "kube-system"
             - resource.attributes["k8s.namespace.name"] == "{{ .Release.Namespace }}"
+      # Drops health-check and metrics-scrape spans. SDKs put the path in
+      # http.route, http.target or url.path; the node agent in http.path (query
+      # string dropped).
       filter/drop_health_check:
         error_mode: ignore
         traces:
           span:
-            - attributes["http.route"] == "/health"
-            - attributes["http.route"] == "/healthz"
-            - attributes["http.route"] == "/live"
-            - attributes["http.route"] == "/ready"
-            - attributes["http.route"] == "/metrics"
-            - attributes["http.target"] == "/health"
-            - attributes["http.target"] == "/healthz"
-            - attributes["http.target"] == "/live"
-            - attributes["http.target"] == "/ready"
-            - attributes["http.target"] == "/metrics"
-            - attributes["url.path"] == "/health"
-            - attributes["url.path"] == "/healthz"
-            - attributes["url.path"] == "/live"
-            - attributes["url.path"] == "/ready"
-            - attributes["url.path"] == "/metrics"
+            - IsMatch(span.attributes["http.route"], "^/(health|healthz|live|livez|ready|readyz|metrics)$")
+            - IsMatch(span.attributes["http.target"], "^/(health|healthz|live|livez|ready|readyz|metrics)$")
+            - IsMatch(span.attributes["url.path"], "^/(health|healthz|live|livez|ready|readyz|metrics)$")
+            - IsMatch(span.attributes["http.path"], "^/(health|healthz|live|livez|ready|readyz|metrics)$")
       batch:
         timeout: 5s
         send_batch_size: 25000
