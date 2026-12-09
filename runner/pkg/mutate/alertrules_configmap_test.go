@@ -249,3 +249,68 @@ func TestHandlers_RuleActionsInConfigMapMode(t *testing.T) {
 		t.Error("rule action registered with neither a dynamic client nor vmalert")
 	}
 }
+
+// A rule vmalert would refuse is refused with vmalert's reason and nothing is
+// saved: one bad file stops vmalert loading every rule.
+func TestRuleConfigMap_RefusesWhatVMAlertRefuses(t *testing.T) {
+	ctx := context.Background()
+	m, cs := cmMutator(t, chartRulesCM(t))
+	if _, err := m.CreateOrReplaceAlertRule(ctx, LegacyAlertRuleParams{Alert: "Good", Expr: "up == 0"}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := m.CreateOrReplaceAlertRule(ctx, LegacyAlertRuleParams{Alert: "Bad", Expr: "rate(up[5m]"})
+	if err == nil || !strings.Contains(err.Error(), "vmalert would refuse") {
+		t.Fatalf("bad expression: want a refusal, got %v", err)
+	}
+	_, err = m.CreateOrReplaceAlertRule(ctx, LegacyAlertRuleParams{Alert: "BadTpl", Expr: "up == 0",
+		Annotations: map[string]any{"summary": "{{ humanise $value }}"}})
+	if err == nil || !strings.Contains(err.Error(), "humanise") {
+		t.Fatalf("bad template: want a refusal, got %v", err)
+	}
+	if got := rulesOf(t, cs, LegacyAlertRuleCRDName); len(got) != 1 || got[0]["alert"] != "Good" {
+		t.Fatalf("refused rules were saved: %v", got)
+	}
+
+	// No new ConfigMap for a first rule that is refused.
+	m2, cs2 := cmMutator(t)
+	if _, err := m2.CreateOrReplaceAlertRule(ctx, LegacyAlertRuleParams{Alert: "Bad", Expr: "sum("}); err == nil {
+		t.Fatal("bad first rule accepted")
+	}
+	if _, err := cs2.CoreV1().ConfigMaps(testNS).Get(ctx, LegacyAlertRuleCRDName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("ConfigMap created for a refused rule: %v", err)
+	}
+
+	// Editing a default rule into one vmalert would refuse is refused too.
+	loc := AlertRuleLocator{Name: "nudgebee-agent.rules", Namespace: testNS, Group: "kubernetes-apps", Alert: "KubeHpaMaxedOut"}
+	if _, err := m.PatchAlertRuleInCR(ctx, loc, LegacyAlertRuleParams{Expr: "a >", Duration: "20m"}); err == nil {
+		t.Fatal("bad edit of a default rule accepted")
+	}
+	if got := rulesOf(t, cs, "nudgebee-agent.rules"); got[0]["expr"] != "a > 1" {
+		t.Fatalf("refused edit was saved: %v", got)
+	}
+}
+
+// A file that is already broken (edited by hand) can still have rules removed:
+// removing cannot break a file, and is how a broken one is repaired.
+func TestRuleConfigMap_DeleteFromBrokenFile(t *testing.T) {
+	ctx := context.Background()
+	data, err := vmalertrules.Encode([]any{map[string]any{"name": "g", "rules": []any{
+		map[string]any{"alert": "Broken", "expr": "rate(up[5m]"},
+		map[string]any{"alert": "Fine", "expr": "up == 0"},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, cs := cmMutator(t, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: LegacyAlertRuleCRDName, Namespace: testNS,
+			Labels: map[string]string{vmalertrules.LabelKey: vmalertrules.LabelValue}},
+		Data: map[string]string{vmalertrules.DataKey: data},
+	})
+	if err := m.DeleteAlertRule(ctx, "Broken"); err != nil {
+		t.Fatalf("removing the broken rule: %v", err)
+	}
+	if got := rulesOf(t, cs, LegacyAlertRuleCRDName); len(got) != 1 || got[0]["alert"] != "Fine" {
+		t.Fatalf("after removal: %v", got)
+	}
+}

@@ -57,8 +57,11 @@ var errNoRuleConfigMap = errors.New("mutate: vmalert rule ConfigMap not found")
 // agent's namespace and saves the result, retrying on conflict. With create the
 // ConfigMap is created when missing; without it a missing ConfigMap returns
 // errNoRuleConfigMap. edit returns false to save nothing. A ConfigMap that does
-// not carry the vmalert rules label is never changed.
-func (m *Mutator) editRuleConfigMap(ctx context.Context, name string, create bool, edit func([]any) ([]any, bool, error)) (*corev1.ConfigMap, error) {
+// not carry the vmalert rules label is never changed. With check the result is
+// checked as vmalert checks a rule file, and refused unsaved when vmalert would
+// refuse it: one bad file stops vmalert loading any rule. Removing rules passes
+// no check, as it cannot break a file and is how a broken one is repaired.
+func (m *Mutator) editRuleConfigMap(ctx context.Context, name string, create, check bool, edit func([]any) ([]any, bool, error)) (*corev1.ConfigMap, error) {
 	cms, err := m.ruleConfigMaps()
 	if err != nil {
 		return nil, err
@@ -73,6 +76,11 @@ func (m *Mutator) editRuleConfigMap(ctx context.Context, name string, create boo
 			groups, changed, eerr := edit(nil)
 			if eerr != nil || !changed {
 				return eerr
+			}
+			if check {
+				if verr := vmalertrules.Validate(groups); verr != nil {
+					return verr
+				}
 			}
 			data, eerr := vmalertrules.Encode(groups)
 			if eerr != nil {
@@ -119,6 +127,11 @@ func (m *Mutator) editRuleConfigMap(ctx context.Context, name string, create boo
 			result = existing
 			return nil
 		}
+		if check {
+			if verr := vmalertrules.Validate(groups); verr != nil {
+				return verr
+			}
+		}
 		data, eerr := vmalertrules.Encode(groups)
 		if eerr != nil {
 			return eerr
@@ -161,7 +174,7 @@ func (m *Mutator) createOrReplaceAlertRuleInConfigMap(ctx context.Context, p Leg
 		return nil, errors.New("mutate: alert and expr required")
 	}
 	rule := legacyRule(p)
-	cm, err := m.editRuleConfigMap(ctx, LegacyAlertRuleCRDName, true, func(groups []any) ([]any, bool, error) {
+	cm, err := m.editRuleConfigMap(ctx, LegacyAlertRuleCRDName, true, true, func(groups []any) ([]any, bool, error) {
 		return upsertLegacyRule(groups, p.Alert, rule), true, nil
 	})
 	if err != nil {
@@ -174,7 +187,7 @@ func (m *Mutator) deleteAlertRuleInConfigMap(ctx context.Context, alert string) 
 	if alert == "" {
 		return errors.New("mutate: alert name required")
 	}
-	_, err := m.editRuleConfigMap(ctx, LegacyAlertRuleCRDName, false, func(groups []any) ([]any, bool, error) {
+	_, err := m.editRuleConfigMap(ctx, LegacyAlertRuleCRDName, false, false, func(groups []any) ([]any, bool, error) {
 		groups, changed := removeRulesByAlert(groups, alert)
 		return groups, changed, nil
 	})
@@ -194,7 +207,7 @@ func (m *Mutator) patchAlertRuleInConfigMap(ctx context.Context, loc AlertRuleLo
 	if err := m.ruleConfigMapNamespace(loc.Namespace); err != nil {
 		return nil, err
 	}
-	cm, err := m.editRuleConfigMap(ctx, loc.Name, false, func(groups []any) ([]any, bool, error) {
+	cm, err := m.editRuleConfigMap(ctx, loc.Name, false, true, func(groups []any) ([]any, bool, error) {
 		groups, err := patchLocatedRule(groups, loc, p)
 		return groups, err == nil, err
 	})
@@ -211,7 +224,7 @@ func (m *Mutator) deleteAlertRuleInConfigMapLocated(ctx context.Context, loc Ale
 	if err := m.ruleConfigMapNamespace(loc.Namespace); err != nil {
 		return err
 	}
-	_, err := m.editRuleConfigMap(ctx, loc.Name, false, func(groups []any) ([]any, bool, error) {
+	_, err := m.editRuleConfigMap(ctx, loc.Name, false, false, func(groups []any) ([]any, bool, error) {
 		groups, err := removeLocatedRule(groups, loc)
 		return groups, err == nil, err
 	})
@@ -250,7 +263,7 @@ func (m *Mutator) createOrReplaceRuleManifestInConfigMap(ctx context.Context, ru
 	if manifest.Metadata.Name != LegacyAlertRuleCRDName {
 		return nil, fmt.Errorf("mutate: vmalert evaluates rules only from ConfigMap %q, not %q", LegacyAlertRuleCRDName, manifest.Metadata.Name)
 	}
-	cm, err := m.editRuleConfigMap(ctx, manifest.Metadata.Name, true, func([]any) ([]any, bool, error) {
+	cm, err := m.editRuleConfigMap(ctx, manifest.Metadata.Name, true, true, func([]any) ([]any, bool, error) {
 		return manifest.Spec.Groups, true, nil
 	})
 	if err != nil {
