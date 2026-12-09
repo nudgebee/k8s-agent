@@ -109,13 +109,29 @@ func TestScopedToken_NegativeProbeAllowedIsOnlyAWarning(t *testing.T) {
 	}
 }
 
-func TestNewSplit_ScopedMayNotReuseRunnerIdentities(t *testing.T) {
+func TestNewSplit_ScopedOnTheAgentsOwnAccountsIsDropped(t *testing.T) {
 	base := &rest.Config{Host: "https://192.0.2.10"}
 	cs := fake.NewClientset()
-	for _, sa := range []string{"rel-reader", "rel-writer"} {
-		_, err := NewSplit(base, cs, nil, Config{Namespace: "nb", ReaderSA: "rel-reader", WriterSA: "rel-writer", Scoped: map[string]string{"x": sa}}, nil)
-		if err == nil {
-			t.Fatalf("scoped identity on %s accepted", sa)
+	for _, sa := range []string{"rel-reader", "rel-writer", "rel-runner", "rel-script", "rel-script-write", "rel-scanner"} {
+		s, err := NewSplit(base, cs, nil, Config{
+			Namespace: "nb", ReaderSA: "rel-reader", WriterSA: "rel-writer",
+			Own:    []string{"rel-runner", "rel-script", "rel-script-write", "rel-scanner"},
+			Scoped: map[string]string{"x": sa, "ok": "team-ops"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("%s: %v (want the identity dropped, not an error)", sa, err)
+		}
+		if got := strings.Join(s.ScopedNames(), ","); got != "ok" {
+			t.Fatalf("%s: ScopedNames = %q, want only ok", sa, got)
+		}
+		if !strings.Contains(s.DroppedScoped["x"], sa) {
+			t.Fatalf("%s: DroppedScoped = %v", sa, s.DroppedScoped)
+		}
+		if _, err := s.ScopedToken(context.Background(), "x"); !errors.Is(err, ErrUnknownScoped) {
+			t.Fatalf("%s: dropped identity token err = %v, want ErrUnknownScoped", sa, err)
+		}
+		if _, err := s.ScopedServiceAccount("x"); !errors.Is(err, ErrUnknownScoped) {
+			t.Fatalf("%s: dropped identity SA err = %v", sa, err)
 		}
 	}
 	s, err := NewSplit(base, cs, nil, Config{Namespace: "nb", ReaderSA: "rel-reader", Scoped: map[string]string{"b": "rel-scoped-b", "a": "rel-scoped-a"}}, nil)
@@ -127,5 +143,11 @@ func TestNewSplit_ScopedMayNotReuseRunnerIdentities(t *testing.T) {
 	}
 	if s.Scoped["a"].ServiceAccount != Username("nb", "rel-scoped-a") {
 		t.Fatalf("SA = %q", s.Scoped["a"].ServiceAccount)
+	}
+	if sa, err := s.ScopedServiceAccount("a"); err != nil || sa != "rel-scoped-a" {
+		t.Fatalf("ScopedServiceAccount = %q, %v", sa, err)
+	}
+	if len(s.DroppedScoped) != 0 {
+		t.Fatalf("DroppedScoped = %v", s.DroppedScoped)
 	}
 }

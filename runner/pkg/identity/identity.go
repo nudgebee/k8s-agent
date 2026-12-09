@@ -59,6 +59,9 @@ type Set struct {
 	// Scoped are the chart's runner.scopedIdentities, by declared name. Their
 	// tokens are minted per command (ScopedToken), never kept refreshed.
 	Scoped map[string]*Clients
+	// DroppedScoped are the declared scoped identities left out because their
+	// ServiceAccount is one the agent uses itself: name -> reason.
+	DroppedScoped map[string]string
 
 	mu     sync.RWMutex
 	status map[string]Status
@@ -74,6 +77,10 @@ type Config struct {
 	ReaderSA, ExecSA, WriterSA string
 	// Scoped maps a declared scoped identity name to its ServiceAccount.
 	Scoped map[string]string
+	// Own lists the other ServiceAccounts the agent itself uses (its own pod's,
+	// scanner, script, script-write). A scoped identity naming one of them, or
+	// the reader, exec or writer account, is dropped (DroppedScoped).
+	Own []string
 }
 
 // Legacy returns a Set where every identity is the base client.
@@ -109,12 +116,27 @@ func NewSplit(base *rest.Config, baseTyped kubernetes.Interface, baseDyn dynamic
 			return nil, err
 		}
 	}
+	own := map[string]struct{}{}
+	for _, sa := range append([]string{cfg.ReaderSA, cfg.ExecSA, cfg.WriterSA}, cfg.Own...) {
+		if sa != "" {
+			own[sa] = struct{}{}
+		}
+	}
 	for name, sa := range cfg.Scoped {
 		if name == "" || sa == "" {
 			return nil, fmt.Errorf("identity: scoped identity %q needs a name and a service account", name)
 		}
-		if sa == cfg.ReaderSA || sa == cfg.ExecSA || sa == cfg.WriterSA {
-			return nil, fmt.Errorf("identity: scoped identity %q may not use the %s service account", name, sa)
+		if _, ok := own[sa]; ok {
+			// Not fatal: the rest of the agent keeps working, and the
+			// identity is refused like an undeclared one.
+			if s.DroppedScoped == nil {
+				s.DroppedScoped = map[string]string{}
+			}
+			s.DroppedScoped[name] = fmt.Sprintf("service account %s is one the agent uses itself", sa)
+			if logger != nil {
+				logger.Error("identities: scoped identity dropped: its service account is one the agent uses itself", "identity", name, "service_account", sa)
+			}
+			continue
 		}
 		c, err := newClients(ScopedPrefix+name, base, baseTyped, cfg.Namespace, sa, logger)
 		if err != nil {

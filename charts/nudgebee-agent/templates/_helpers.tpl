@@ -232,6 +232,15 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
       value: {{ . | quote }}
     - name: SCOPED_KUBECTL_DIR
       value: /scoped-kubectl
+    {{- with include "nudgebee-agent.scopedScriptIdentitiesEnv" $ }}
+    - name: RUNNER_SCOPED_SCRIPT_IDENTITIES
+      value: {{ . | quote }}
+    {{- end }}
+    # The runner's own account: a scoped identity naming it is dropped.
+    - name: RUNNER_SERVICE_ACCOUNT
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.serviceAccountName
     {{- end }}
     {{- end }}
     {{- if .Values.runner.scriptPods.allowWrite }}
@@ -1286,11 +1295,55 @@ credentials, from one list in pkg/kube/secretpolicy.go.
 {{- end }}
 
 {{/*
+ServiceAccount of one runner.scopedIdentities entry: its
+existingServiceAccount, or the <fullname>-scoped-<name> account the chart
+creates. Call with (dict "id" $entry "root" $).
+*/}}
+{{- define "nudgebee-agent.scopedIdentityServiceAccount" -}}
+{{- if .id.existingServiceAccount -}}
+{{- .id.existingServiceAccount -}}
+{{- else -}}
+{{- printf "%s-scoped-%s" (include "nudgebee-agent.fullname" .root) .id.name -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Every ServiceAccount name this release renders, whether or not the part that
+renders it is turned on, as a JSON list: the runner and its split identities,
+the script and scan accounts, the forwarder, ClickHouse, the
+opentelemetry-collector subchart (same rule as collector-timeseries.yaml),
+every chart-created scoped identity, and "default". A scoped identity may not
+name one of these as its existingServiceAccount. helm-dev-lint.yml renders the
+whole chart and checks that every ServiceAccount in the output is in this
+list.
+*/}}
+{{- define "nudgebee-agent.renderedServiceAccounts" -}}
+{{- $fullname := include "nudgebee-agent.fullname" . }}
+{{- $out := list "default" }}
+{{- range $sa := list "runner-service-account" "runner-reader" "runner-exec" "runner-writer" "script" "scanner" "script-write" "forwarder-service-account" }}
+{{- $out = append $out (printf "%s-%s" $fullname $sa) }}
+{{- end }}
+{{- $out = append $out (include "nudgebee-agent.clickhouse.servicename" .) }}
+{{- $collector := index .Values "opentelemetry-collector" | default dict }}
+{{- $otelDefault := ternary (include "nudgebee-agent.otelcollector.servicename" .) "default" (dig "serviceAccount" "create" true $collector) }}
+{{- $out = append $out (default $otelDefault (dig "serviceAccount" "name" "" $collector)) }}
+{{- range $id := (.Values.runner.scopedIdentities | default list) }}
+{{- if and (kindIs "map" $id) $id.name (not $id.existingServiceAccount) }}
+{{- $out = append $out (printf "%s-scoped-%s" $fullname $id.name) }}
+{{- end }}
+{{- end }}
+{{- $out | uniq | toJson }}
+{{- end }}
+
+{{/*
 Validates runner.scopedIdentities and renders nothing. Each entry declares a
-ServiceAccount <fullname>-scoped-<name> that the scoped kubectl action can run
-as. Fails the render on a bad or duplicate name, on entries without
-runner.splitIdentities, and under runner.readOnly on any verb other than
-get, list or watch.
+ServiceAccount that the scoped kubectl action can run as: one the chart
+creates, <fullname>-scoped-<name>, with the entry's rules, or an
+existingServiceAccount the owner manages. Fails the render on a bad or
+duplicate name, on entries without runner.splitIdentities, on an
+existingServiceAccount that this release renders or that comes with rules,
+and under runner.readOnly on any verb other than get, list or watch, or on an
+existingServiceAccount without acknowledgeExternalRbac.
 */}}
 {{- define "nudgebee-agent.validateScopedIdentities" -}}
 {{- $seen := dict }}
@@ -1316,6 +1369,30 @@ get, list or watch.
 {{- fail (printf "runner.scopedIdentities: name %q is declared twice" $name) }}
 {{- end }}
 {{- $_ := set $seen $name true }}
+{{- if and (hasKey $id "allowScripts") (not (kindIs "bool" $id.allowScripts)) }}
+{{- fail (printf "runner.scopedIdentities %q: allowScripts must be true or false" $name) }}
+{{- end }}
+{{- if and (hasKey $id "acknowledgeExternalRbac") (not (kindIs "bool" $id.acknowledgeExternalRbac)) }}
+{{- fail (printf "runner.scopedIdentities %q: acknowledgeExternalRbac must be true or false" $name) }}
+{{- end }}
+{{- if hasKey $id "existingServiceAccount" }}
+{{- $sa := toString ($id.existingServiceAccount | default "") }}
+{{- if or (gt (len $sa) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $sa)) }}
+{{- fail (printf "runner.scopedIdentities %q: existingServiceAccount %q is not a valid ServiceAccount name" $name $sa) }}
+{{- end }}
+{{- if or $id.clusterRules $id.namespaceRules }}
+{{- fail (printf "runner.scopedIdentities %q: existingServiceAccount takes no clusterRules or namespaceRules; the account's own RBAC applies" $name) }}
+{{- end }}
+{{- if has $sa (include "nudgebee-agent.renderedServiceAccounts" $ | fromJsonArray) }}
+{{- fail (printf "runner.scopedIdentities %q: existingServiceAccount %q is an account this chart renders; name an account you manage" $name $sa) }}
+{{- end }}
+{{- if and $.Values.runner.readOnly (not $id.acknowledgeExternalRbac) }}
+{{- fail (printf "runner.readOnly is on, but runner.scopedIdentities %q uses existingServiceAccount %q, whose RBAC the chart cannot see: set acknowledgeExternalRbac: true to accept that the read-only guarantee does not cover it" $name $sa) }}
+{{- end }}
+{{- else }}
+{{- if hasKey $id "acknowledgeExternalRbac" }}
+{{- fail (printf "runner.scopedIdentities %q: acknowledgeExternalRbac applies only with existingServiceAccount" $name) }}
+{{- end }}
 {{- $rules := list }}
 {{- range $r := ($id.clusterRules | default list) }}{{ $rules = append $rules $r }}{{ end }}
 {{- if and $id.namespaceRules (not (kindIs "map" $id.namespaceRules)) }}
@@ -1344,6 +1421,7 @@ get, list or watch.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- end }}
 
 {{/*
 RUNNER_SCOPED_IDENTITIES value: name=serviceaccount pairs, comma separated.
@@ -1351,13 +1429,38 @@ Empty when none are declared or split identities are off.
 */}}
 {{- define "nudgebee-agent.scopedIdentitiesEnv" -}}
 {{- if .Values.runner.splitIdentities }}
-{{- $fullname := include "nudgebee-agent.fullname" . }}
 {{- $pairs := list }}
 {{- range $id := (.Values.runner.scopedIdentities | default list) }}
-{{- $pairs = append $pairs (printf "%s=%s-scoped-%s" $id.name $fullname $id.name) }}
+{{- $pairs = append $pairs (printf "%s=%s" $id.name (include "nudgebee-agent.scopedIdentityServiceAccount" (dict "id" $id "root" $))) }}
 {{- end }}
 {{- join "," $pairs }}
 {{- end }}
+{{- end }}
+
+{{/*
+RUNNER_SCOPED_SCRIPT_IDENTITIES value: the names of the scoped identities with
+allowScripts, comma separated. Script pods may run only as these.
+*/}}
+{{- define "nudgebee-agent.scopedScriptIdentitiesEnv" -}}
+{{- if .Values.runner.splitIdentities }}
+{{- $names := list }}
+{{- range $id := (.Values.runner.scopedIdentities | default list) }}
+{{- if $id.allowScripts }}{{ $names = append $names $id.name }}{{ end }}
+{{- end }}
+{{- join "," $names }}
+{{- end }}
+{{- end }}
+
+{{/*
+"name (service account)" of each scoped identity backed by an
+existingServiceAccount, comma separated.
+*/}}
+{{- define "nudgebee-agent.scopedIdentitiesExternal" -}}
+{{- $out := list }}
+{{- range $id := (.Values.runner.scopedIdentities | default list) }}
+{{- if $id.existingServiceAccount }}{{ $out = append $out (printf "%s (%s)" $id.name $id.existingServiceAccount) }}{{ end }}
+{{- end }}
+{{- join ", " $out }}
 {{- end }}
 
 {{/*

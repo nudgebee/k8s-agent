@@ -25,6 +25,16 @@ func (s *Set) ScopedNames() []string {
 	return out
 }
 
+// ScopedServiceAccount returns the ServiceAccount name of the declared scoped
+// identity name, or ErrUnknownScoped.
+func (s *Set) ScopedServiceAccount(name string) (string, error) {
+	c, ok := s.Scoped[name]
+	if !s.Split || !ok {
+		return "", fmt.Errorf("scoped identity %q: %w", name, ErrUnknownScoped)
+	}
+	return c.SAName, nil
+}
+
 // ScopedToken mints a fresh short-lived token for the declared scoped
 // identity name. The first time an identity is used, and again after a
 // failed proof, it proves the token authenticates as that identity's

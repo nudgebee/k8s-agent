@@ -5,13 +5,15 @@ in a ClusterRole, namespaceRules in a Role per namespace. An automation step
 names the identity, and the runner runs that step's kubectl command with a
 short-lived token for it, so the API server allows only what these rules
 grant. The runner can mint those tokens (runner-identities.yaml) but never
-runs anything else as these accounts.
+runs anything else as these accounts. An entry with existingServiceAccount
+renders nothing here: that account and its RBAC are the owner's.
 */}}
 {{- include "nudgebee-agent.validateScopedIdentities" . }}
 {{- if .Values.runner.splitIdentities }}
 {{- $fullname := include "nudgebee-agent.fullname" . }}
 {{- $pullSecrets := include "nudgebee-agent.imagePullSecrets" (dict "secrets" .Values.runnerServiceAccount.imagePullSecrets "root" .) }}
 {{- range $id := (.Values.runner.scopedIdentities | default list) }}
+{{- if not $id.existingServiceAccount }}
 {{- $sa := printf "%s-scoped-%s" $fullname $id.name }}
 ---
 apiVersion: v1
@@ -77,6 +79,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ $sa }}
     namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

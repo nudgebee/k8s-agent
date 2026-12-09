@@ -70,9 +70,11 @@ type Runner struct {
 	// WriteServiceAccount is the account a request with cluster_access=write
 	// runs as. Empty → such requests are refused.
 	WriteServiceAccount string
-	AccountID           string        // tenant id; passed through to FindingResponse
-	PollInterval        time.Duration // status poll cadence; default 5s
-	Now                 func() time.Time
+	// Scoped is set in split identity mode; nil refuses ScopedActionName.
+	Scoped       *Scoped
+	AccountID    string        // tenant id; passed through to FindingResponse
+	PollInterval time.Duration // status poll cadence; default 5s
+	Now          func() time.Time
 }
 
 // New builds a Runner with defaults filled in.
@@ -191,6 +193,12 @@ func (r *Runner) Handle(ctx context.Context, params map[string]any) (any, error)
 	if namespace == "" {
 		namespace = r.DefaultNamespace
 	}
+	return r.run(ctx, params, image, command, podName, namespace, secret, serviceAccount, mountToken), nil
+}
+
+// run creates the script ConfigMap and pod, waits for the pod, reads its logs
+// and cleans both up. It always returns the FindingResponse-shaped map.
+func (r *Runner) run(ctx context.Context, params map[string]any, image, command, podName, namespace, secret, serviceAccount string, mountToken bool) map[string]any {
 	if podName == "" {
 		podName = "nb-pod-" + uuid.NewString()
 	}
@@ -216,23 +224,23 @@ func (r *Runner) Handle(ctx context.Context, params map[string]any) (any, error)
 	cmName := fmt.Sprintf("nb-script-%s", shortUUID())
 	if err := r.createConfigMap(ctx, namespace, cmName, encodedForCM); err != nil {
 		return r.failure(params, namespace, podName, image, command, secret,
-			fmt.Sprintf("create configmap: %v", err)), nil
+			fmt.Sprintf("create configmap: %v", err))
 	}
 	defer r.deleteConfigMap(namespace, cmName)
 
 	if err := r.createPod(ctx, namespace, podName, image, cmName, secret, serviceAccount, mountToken, envVars); err != nil {
 		return r.failure(params, namespace, podName, image, command, secret,
-			fmt.Sprintf("create pod: %v", err)), nil
+			fmt.Sprintf("create pod: %v", err))
 	}
 	defer r.deletePod(namespace, podName)
 
 	logs, waitErr := r.waitAndReadLogs(ctx, namespace, podName, time.Duration(waitMinutes)*time.Minute)
 	if waitErr != nil {
 		return r.failure(params, namespace, podName, image, command, secret,
-			waitErr.Error()), nil
+			waitErr.Error())
 	}
 
-	return r.success(params, namespace, podName, image, command, secret, logs), nil
+	return r.success(params, namespace, podName, image, command, secret, logs)
 }
 
 func (r *Runner) createConfigMap(ctx context.Context, ns, name, b64Script string) error {

@@ -49,6 +49,9 @@
             "required": ["name"],
             "properties": {
               "name": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,38}[a-z0-9])?$" },
+              "existingServiceAccount": { "type": "string", "description": "Use this ServiceAccount in the release namespace, with its own RBAC, instead of creating one. No rules with it." },
+              "acknowledgeExternalRbac": { "type": "boolean", "description": "Required with existingServiceAccount when runner.readOnly is on: the read-only guarantee does not cover that account." },
+              "allowScripts": { "type": "boolean", "description": "Let script steps run their pod as this identity. Off by default." },
               "clusterRules": { "type": "array", "items": { "type": "object" } },
               "namespaceRules": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "object" } } }
             }

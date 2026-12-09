@@ -471,3 +471,18 @@ func TestParseScopedIdentities(t *testing.T) {
 		t.Fatal("empty input must give no identities")
 	}
 }
+
+func TestParseNameSet(t *testing.T) {
+	got := ParseNameSet(" ops, ,ns-a,ops,")
+	if len(got) != 2 {
+		t.Fatalf("got %v, want ops and ns-a", got)
+	}
+	for _, name := range []string{"ops", "ns-a"} {
+		if _, ok := got[name]; !ok {
+			t.Fatalf("got %v, missing %s", got, name)
+		}
+	}
+	if ParseNameSet("") != nil {
+		t.Fatal("empty input must give nil")
+	}
+}

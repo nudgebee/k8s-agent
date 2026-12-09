@@ -48,6 +48,23 @@ running install reaches the collector when its pod restarts.
 
 WARNING: runner.scopedIdentities {{ . }} grant Secrets, a wildcard resource or
 a connect subresource (exec, attach, portforward, proxy). The scoped kubectl
-action never runs those commands, but anything else holding a token for these
-accounts could. Remove those rules unless you need them.
+action never runs those commands, but a script pod (allowScripts) or anything
+else holding a token for these accounts could. Remove those rules unless you
+need them.
+{{- end }}
+{{- with include "nudgebee-agent.scopedScriptIdentitiesEnv" . }}
+
+WARNING: runner.scopedIdentities {{ . }} allow scripts. A script step that names
+one runs any code, in an image the step chooses, as that account in namespace
+{{ $.Release.Namespace }}: everything the account's RBAC grants, plus anything
+else the account carries (a cloud workload-identity annotation, image pull
+secrets) and any cloud credentials the step passes in. The verb limits of the
+scoped kubectl action do not apply to scripts.
+{{- end }}
+{{- with include "nudgebee-agent.scopedIdentitiesExternal" . }}
+
+NOTE: runner.scopedIdentities {{ . }} use a ServiceAccount you manage. The
+chart did not create its RBAC and cannot check it{{ if $.Values.runner.readOnly }}, so the read-only
+guarantee of runner.readOnly does not cover these identities{{ end }}. The account must
+exist in namespace {{ $.Release.Namespace }}.
 {{- end }}
