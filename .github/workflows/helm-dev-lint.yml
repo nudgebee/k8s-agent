@@ -68,6 +68,8 @@ jobs:
           # references, so render the collector-off variant too and check it.
           helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent \
             --set opentelemetry-collector.enabled=false > /tmp/rendered-no-otel.yaml
+          helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent \
+            --set vmalert.enabled=true --set clickhouse.timeseries.enabled=true > /tmp/rendered-vmalert.yaml
 
       # Guards a whole bug class: a workload referencing a Secret/ConfigMap the
       # release does not create. kubelet cannot resolve the reference, so the pod
@@ -78,7 +80,7 @@ jobs:
       - name: Assert no workload references a Secret/ConfigMap the release omits
         run: |
           pip install pyyaml
-          python - /tmp/rendered.yaml /tmp/rendered-no-otel.yaml <<'PY'
+          python - /tmp/rendered.yaml /tmp/rendered-no-otel.yaml /tmp/rendered-vmalert.yaml <<'PY'
           import sys, yaml
 
           POD_OWNERS = {'Deployment', 'DaemonSet', 'StatefulSet', 'Job', 'CronJob', 'ReplicaSet'}
@@ -590,6 +592,72 @@ jobs:
           fi
           echo 'ok: collector waits for ClickHouse'
 
+      # vmalert (templates/vmalert.yaml) evaluates the rules where there is no
+      # Prometheus. With it on, the default rules move from the PrometheusRule to
+      # a ConfigMap (never both, or every alert fires twice), the runner writes
+      # UI rules to ConfigMaps, and vmalert queries ClickHouse and posts to the
+      # runner. With it off, nothing of it renders.
+      - name: Assert vmalert
+        run: |
+          python - <<'PY'
+          import subprocess, yaml
+          def render(*args):
+              out = subprocess.run(["helm", "template", "nudgebee-agent", "charts/nudgebee-agent",
+                                    "--namespace", "nudgebee-agent", "--set", "enablePrometheusStack=true", *args],
+                                   capture_output=True, text=True)
+              return out, [d for d in yaml.safe_load_all(out.stdout) if d] if out.returncode == 0 else []
+          def find(docs, kind, name):
+              return next((d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name), None)
+          def runner_env(docs):
+              c = find(docs, "Deployment", "nudgebee-agent-runner")["spec"]["template"]["spec"]["containers"][0]
+              return {e["name"]: e.get("value") for e in c.get("env", [])}
+
+          _, off = render()
+          assert find(off, "PrometheusRule", "nudgebee-agent.rules"), "default PrometheusRule missing with vmalert off"
+          assert not any(d["metadata"]["name"].endswith("-vmalert") for d in off), "vmalert rendered while off"
+          assert find(off, "ConfigMap", "nudgebee-agent.rules") is None, "rule ConfigMap rendered while off"
+          assert "VMALERT_ENABLED" not in runner_env(off)
+
+          # helm upgrade --reuse-values from a release older than vmalert has
+          # no vmalert key: it must render as if vmalert were off.
+          out, null = render("--set", "vmalert=null")
+          assert out.returncode == 0, out.stderr[-300:]
+          assert find(null, "PrometheusRule", "nudgebee-agent.rules"), "default PrometheusRule missing with vmalert=null"
+          assert not any(d["metadata"]["name"].endswith("-vmalert") for d in null), "vmalert rendered with vmalert=null"
+          assert "VMALERT_ENABLED" not in runner_env(null)
+
+          _, on = render("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true")
+          assert find(on, "PrometheusRule", "nudgebee-agent.rules") is None, "default rules rendered twice"
+          cm = find(on, "ConfigMap", "nudgebee-agent.rules")
+          assert cm["metadata"]["labels"]["nudgebee.io/vmalert-rules"] == "true", cm["metadata"]["labels"]
+          prom = find(off, "PrometheusRule", "nudgebee-agent.rules")["spec"]["groups"]
+          assert yaml.safe_load(cm["data"]["rules.yaml"])["groups"] == prom, "ConfigMap rules differ from the PrometheusRule's"
+          spec = find(on, "Deployment", "nudgebee-agent-vmalert")["spec"]["template"]["spec"]
+          args = spec["containers"][0]["args"]
+          for want in ("-rule=/rules/*/rules.yaml",
+                       "-datasource.url=http://nudgebee-agent-clickhouse:8123/prometheus",
+                       "-datasource.basicAuth.passwordFile=/etc/vmalert/clickhouse/password",
+                       "-notifier.url=http://nudgebee-agent-runner.nudgebee-agent.svc"):
+              assert want in args, (want, args)
+          vols = {v["name"]: v for v in spec["volumes"]}
+          assert vols["user-rules"]["configMap"] == {"name": "nudgebee-prometheus.rules", "optional": True}, vols["user-rules"]
+          assert vols["clickhouse-password"]["secret"]["secretName"] == "nudgebee-agent-clickhouse"
+          assert runner_env(on).get("VMALERT_ENABLED") == "true"
+
+          # A non-default ClickHouse admin user removes `default`: vmalert must log in as the configured one.
+          _, nb = render("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",
+                         "--set", "clickhouse.auth.username=nb")
+          nb_args = find(nb, "Deployment", "nudgebee-agent-vmalert")["spec"]["template"]["spec"]["containers"][0]["args"]
+          assert "-datasource.basicAuth.username=nb" in nb_args, nb_args
+
+          for args, want in ((("--set", "vmalert.enabled=true"), "clickhouse.timeseries.enabled=true"),
+                             (("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",
+                               "--set", "opentelemetry-collector.enabled=false"), "bundled ClickHouse")):
+              out, _ = render(*args)
+              assert out.returncode != 0 and want in out.stderr, (args, out.stderr[-300:])
+          print("ok: vmalert")
+          PY
+
       # logs.collection is the one switch for where container logs go. node-agent
       # points the node-agent's log push at the bundled collector and is the only
       # thing that makes the runner report clickhouseLogsCollected. A value it
@@ -847,4 +915,4 @@ jobs:
             -schema-location default \
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
             -skip SecurityContextConstraints \
-            /tmp/rendered.yaml /tmp/rendered-no-otel.yaml
+            /tmp/rendered.yaml /tmp/rendered-no-otel.yaml /tmp/rendered-vmalert.yaml
