@@ -32,7 +32,8 @@ const maxRelayTimeout = 24 * time.Hour
 
 // Handler is one action implementation. It receives a request-scoped context
 // (already wrapped with the 180s deadline) and the action_params map.
-// Return either data (success) or an error (will become status_code 500).
+// Return either data (success) or an error (will become status_code 500; a
+// *Failure is sent with its own status and body).
 type Handler func(ctx context.Context, params map[string]any) (any, error)
 
 // Config tunes pool sizes and timeouts.
@@ -175,7 +176,17 @@ func (d *Dispatcher) HandleTrusted(ctx context.Context, actionName string, param
 	if d.metrics != nil {
 		d.metrics.OnActionDuration(actionName, elapsed.Seconds())
 	}
+	var failure *Failure
 	switch {
+	case errors.As(err, &failure):
+		// The task poller has no status to send: it reports the body, whose own
+		// `success` says the action failed.
+		status, body := failure.reply()
+		logger.Warn("trusted task: action failed", "status", status, "err", failure.Message, "elapsed", elapsed)
+		if d.metrics != nil {
+			d.metrics.OnAction(actionName, "error")
+		}
+		return body, true, nil
 	case errors.Is(err, context.DeadlineExceeded):
 		logger.Error("trusted task: timeout", "elapsed", elapsed)
 		if d.metrics != nil {
@@ -372,7 +383,15 @@ func (d *Dispatcher) Handle(ctx context.Context, msg []byte, send relay.SendFunc
 	if d.metrics != nil {
 		d.metrics.OnActionDuration(actionName, elapsed.Seconds())
 	}
+	var failure *Failure
 	switch {
+	case errors.As(err, &failure):
+		status, body := failure.reply()
+		logger.Warn("dispatch: action failed", "status", status, "err", failure.Message, "elapsed", elapsed)
+		d.respond(send, raw.RequestID, status, body)
+		if d.metrics != nil {
+			d.metrics.OnAction(actionName, "error")
+		}
 	case errors.Is(err, context.DeadlineExceeded):
 		logger.Error("dispatch: task timeout", "elapsed", elapsed)
 		d.respond(send, raw.RequestID, 504, map[string]any{"error": "task timeout"})

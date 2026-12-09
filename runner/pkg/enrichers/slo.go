@@ -2,9 +2,11 @@ package enrichers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -43,11 +45,16 @@ func (s *SLOEnricher) Handler() dispatch.Handler {
 	return func(ctx context.Context, params map[string]any) (any, error) {
 		reports, err := s.compute(ctx, params)
 		if err != nil {
-			return map[string]any{
+			status := http.StatusInternalServerError
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				status = http.StatusGatewayTimeout
+			}
+			return nil, dispatch.Fail(status, err.Error(), map[string]any{
 				"success": false,
 				"data":    []any{},
 				"msg":     err.Error(),
-			}, nil
+				"error":   err.Error(),
+			})
 		}
 		return map[string]any{
 			"success": true,

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // goal 0.99 => objective 0.01, so a bad-request ratio of 0.20 is a 20x burn.
@@ -368,7 +369,19 @@ func everyWindow(v float64) map[int]float64 {
 
 func runSLO(t *testing.T, p *sloProm, window int) map[string]any {
 	t.Helper()
-	resp, err := (&SLOEnricher{q: p}).Handler()(context.Background(), map[string]any{
+	resp, err := runSLOHandler(p, window)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.(map[string]any)
+}
+
+func runSLOHandler(p *sloProm, window int) (any, error) {
+	return runSLOHandlerCtx(context.Background(), p, window)
+}
+
+func runSLOHandlerCtx(ctx context.Context, p *sloProm, window int) (any, error) {
+	return (&SLOEnricher{q: p}).Handler()(ctx, map[string]any{
 		"slo_config": map[string]any{
 			"name":        "availability",
 			"goal":        testGoal,
@@ -378,10 +391,6 @@ func runSLO(t *testing.T, p *sloProm, window int) map[string]any {
 			"window":      window,
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resp.(map[string]any)
 }
 
 func onlyReport(t *testing.T, resp map[string]any) map[string]any {
@@ -461,16 +470,36 @@ func TestSLOGenerator_BurnQueryFailureKeepsSingleWindowVerdict(t *testing.T) {
 	}
 }
 
+// A run that fails because the task ran out of time is a 504, not a 500.
+func TestSLOGenerator_FailureAfterTheDeadlineIs504(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	p := &sloProm{good: everyWindow(999), bad: everyWindow(1), fail: map[string]bool{"bad/3600": true}}
+	reply, err := runSLOHandlerCtx(ctx, p, 3600)
+	if f := failure(t, reply, err); f.Status != 504 {
+		t.Errorf("status = %d; want 504", f.Status)
+	}
+}
+
 // A failed query for the report's own window fails the run instead of
 // reporting an SLI computed without that series.
 func TestSLOGenerator_ReportQueryFailureFailsRun(t *testing.T) {
 	p := &sloProm{good: everyWindow(999), bad: everyWindow(1), fail: map[string]bool{"bad/3600": true}}
-	resp := runSLO(t, p, 3600)
+	reply, err := runSLOHandler(p, 3600)
+	f := failure(t, reply, err)
+	if f.Status != 500 {
+		t.Errorf("status = %d; want 500", f.Status)
+	}
+	resp := f.Body
 	if resp["success"] != false {
 		t.Fatalf("success = %v; want false: %+v", resp["success"], resp)
 	}
 	if msg, _ := resp["msg"].(string); !strings.Contains(msg, "filter_bad") {
 		t.Errorf("msg = %q; want it to name the failed query", msg)
+	}
+	if resp["error"] != resp["msg"] {
+		t.Errorf("error = %v; want the message, %v", resp["error"], resp["msg"])
 	}
 }
 

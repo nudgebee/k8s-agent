@@ -149,7 +149,7 @@ var failFastReasons = map[string]struct{}{
 // — callers always expect a JsonBlock back, success or fail.
 func (r *Runner) Handle(ctx context.Context, params map[string]any) (any, error) {
 	if r.Client == nil {
-		return enrichers.ErrorResponse("podrunner: kubernetes client not configured", 500), nil
+		return nil, enrichers.Fail("podrunner: kubernetes client not configured", 500)
 	}
 
 	image, _ := params["image"].(string)
@@ -159,14 +159,14 @@ func (r *Runner) Handle(ctx context.Context, params map[string]any) (any, error)
 	secret, _ := params["secret"].(string)
 
 	if image == "" {
-		return enrichers.ErrorResponse("pod_script_run_enricher: image is required", 400), nil
+		return nil, enrichers.Fail("pod_script_run_enricher: image is required", 400)
 	}
 	if command == "" {
-		return enrichers.ErrorResponse("pod_script_run_enricher: command is required", 400), nil
+		return nil, enrichers.Fail("pod_script_run_enricher: command is required", 400)
 	}
 	access, err := ClusterAccess(params)
 	if err != nil {
-		return enrichers.ErrorResponse(err.Error(), 400), nil
+		return nil, enrichers.Fail(err.Error(), 400)
 	}
 	serviceAccount, mountToken := r.ServiceAccount, true
 	switch access {
@@ -174,7 +174,7 @@ func (r *Runner) Handle(ctx context.Context, params map[string]any) (any, error)
 		mountToken = false
 	case ClusterAccessWrite:
 		if r.WriteServiceAccount == "" {
-			return enrichers.ErrorResponse("pod_script_run_enricher: cluster_access=write is not enabled on this agent (chart value runner.scriptPods.allowWrite)", 403), nil
+			return nil, enrichers.Fail("pod_script_run_enricher: cluster_access=write is not enabled on this agent (chart value runner.scriptPods.allowWrite)", 403)
 		}
 		serviceAccount = r.WriteServiceAccount
 	}
