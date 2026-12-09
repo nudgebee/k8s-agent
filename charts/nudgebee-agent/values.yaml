@@ -889,12 +889,22 @@ opentelemetry-collector:
       #   queue is full the receiver waits (block_on_overflow), so node-agents
       #   keep unsent lines in the node's log files and send them once
       #   ClickHouse is back.
-      # The queue holds up to queue_size records, about 1-2 KiB each in memory
-      # (100-200 MiB here), within resources.limits.memory; memory_limiter,
-      # first in the pipeline, refuses records (HTTP 503, which node-agents
-      # retry) before memory runs out. Records in the queue are still lost if
-      # the collector itself restarts or is OOM-killed while ClickHouse is down
-      # (the queue is in memory). Traces and metrics keep `clickhouse` above.
+      # The queue is capped in bytes (64 MiB of encoded records, several times
+      # that once decoded in memory), not in records: a count says nothing about
+      # memory when lines are long. While ClickHouse is down the queue stays
+      # full, and memory_limiter, first in every pipeline, refuses everything
+      # (HTTP 503) once the collector's memory passes about 55% of
+      # resources.limits.memory, traces and metrics included. So the queue has
+      # to fit well under that line. Batches are counted in bytes too (16-24
+      # MiB, about the 20000-25000 records of 1 KiB they used to be): a batch
+      # counted in records could need more than the whole queue when lines are
+      # long, and would then wait for flush_timeout every time. Override the
+      # sizers together with the sizes: a size alone is read as bytes, and a
+      # request larger than the whole queue is refused with a 503 every time
+      # it is retried, so a small queue_size stops logs.
+      # Records in the queue are still lost if the collector itself restarts or
+      # is OOM-killed while ClickHouse is down (the queue is in memory). Traces
+      # and metrics keep `clickhouse` above.
       clickhouse/logs:
         endpoint: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.endpoint) }}'
         database: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.database) }}'
@@ -905,13 +915,14 @@ opentelemetry-collector:
         timeout: '{{ include "nudgebee-agent.collectorValue" (list . .Values.config.exporters.clickhouse.timeout) }}'
         sending_queue:
           enabled: true
-          sizer: items
-          queue_size: 100000
+          sizer: bytes
+          queue_size: 67108864
           block_on_overflow: true
           batch:
+            sizer: bytes
             flush_timeout: 5s
-            min_size: 20000
-            max_size: 25000
+            min_size: 16777216
+            max_size: 25165824
         retry_on_failure:
           enabled: true
           initial_interval: 5s
