@@ -39,8 +39,9 @@ const vmalertEpisodeMemory = 24 * time.Hour
 // the runner itself loses this memory; vmalert keeps startsAt while it runs,
 // so only a restart of both at once opens a second event.
 type vmalertEpisodes struct {
-	mu   sync.Mutex
-	open map[string]vmalertEpisode
+	mu        sync.Mutex
+	open      map[string]vmalertEpisode
+	lastSwept time.Time
 }
 
 type vmalertEpisode struct {
@@ -105,11 +106,20 @@ func (e *vmalertEpisodes) findingID(accountID string, a alertManagerAlert, now t
 	return ep.id
 }
 
+// vmalertSweepInterval spaces the sweeps, so a request does not scan the whole
+// map every time vmalert sends.
+const vmalertSweepInterval = 10 * time.Minute
+
 // sweep forgets episodes unsent for vmalertEpisodeMemory, so the map holds only
-// alerts vmalert reported in the last day.
+// alerts vmalert reported in the last day. It runs at most once per
+// vmalertSweepInterval.
 func (e *vmalertEpisodes) sweep(now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if now.Sub(e.lastSwept) < vmalertSweepInterval {
+		return
+	}
+	e.lastSwept = now
 	for fp, ep := range e.open {
 		if now.Sub(ep.lastSeen) >= vmalertEpisodeMemory {
 			delete(e.open, fp)
