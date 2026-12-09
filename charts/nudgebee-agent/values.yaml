@@ -427,6 +427,19 @@ runner:
   # action accepts read verbs plus scale, rollout, annotate, label, delete,
   # cordon, uncordon, drain, patch and set image|resources|env, never reads
   # local files, and needs a request signed by the relay.
+  #
+  # existingServiceAccount: <name> uses a ServiceAccount you manage in the
+  # release namespace (your own RBAC, GitOps, policy engine) instead: the chart
+  # creates no account or RBAC for it and takes no rules with it. It may not be
+  # an account this chart renders. Under readOnly it needs
+  # acknowledgeExternalRbac: true, because the chart cannot see that RBAC.
+  #
+  # allowScripts: true (default false) also lets script steps run their pod as
+  # the identity. A script runs any code, in an image the step chooses, with
+  # everything the account's RBAC grants plus anything else the account carries
+  # (a cloud workload-identity annotation, image pull secrets); the kubectl verb
+  # limits above do not apply. Script pods run in the release namespace with no
+  # Secret mounted.
   #   scopedIdentities:
   #     - name: shop-restarter
   #       namespaceRules:
@@ -439,6 +452,9 @@ runner:
   #         - apiGroups: [""]
   #           resources: ["nodes"]
   #           verbs: ["get", "list"]
+  #     - name: platform-ops
+  #       existingServiceAccount: platform-ops
+  #       allowScripts: true
   scopedIdentities: []
   imagePullSecrets: []
   # Extra volumes on the runner pod. The common use is trusting a private CA

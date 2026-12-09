@@ -53,6 +53,10 @@ func setupIdentities(ctx context.Context, cfg *config.Config, typed kubernetes.I
 		ExecSA:    cfg.ExecServiceAccount,
 		WriterSA:  cfg.WriterServiceAccount,
 		Scoped:    cfg.ScopedIdentities,
+		// Accounts this process runs as or starts pods as. The chart also
+		// refuses every other account it renders (forwarder, ClickHouse,
+		// collector) at render time; the agent does not know those names.
+		Own: []string{cfg.RunnerServiceAccount, cfg.ScannerServiceAccount, cfg.ScriptServiceAccount, cfg.ScriptWriteServiceAccount},
 	}, logger)
 	if err != nil {
 		return nil, false, fmt.Errorf("split identities: %w", err)
@@ -196,6 +200,9 @@ func identityProblems(ids *identity.Set) map[string]string {
 	}
 	for name, st := range ids.ScopedStatuses() {
 		add(identity.ScopedPrefix+name, st)
+	}
+	for name, reason := range ids.DroppedScoped {
+		out[identity.ScopedPrefix+name] = "dropped: " + reason
 	}
 	return out
 }

@@ -255,6 +255,13 @@ type Config struct {
 	// working directory (SCOPED_KUBECTL_DIR).
 	ScopedIdentities map[string]string
 	ScopedKubectlDir string
+	// ScopedScriptIdentities are the scoped identity names with allowScripts
+	// (RUNNER_SCOPED_SCRIPT_IDENTITIES, "name,name"): pod_script_run_scoped
+	// runs a script pod only as one of these.
+	ScopedScriptIdentities map[string]struct{}
+	// RunnerServiceAccount is the runner pod's own ServiceAccount
+	// (RUNNER_SERVICE_ACCOUNT); a scoped identity naming it is dropped.
+	RunnerServiceAccount string
 
 	// ScannerAutoCopyPullSecrets lets image scans pull private images by copying
 	// the scanned workload's imagePullSecrets into the scanner namespace. On by
@@ -459,6 +466,8 @@ func FromEnv() (*Config, error) {
 		WriterServiceAccount:      os.Getenv("WRITER_SERVICE_ACCOUNT"),
 		ScopedIdentities:          ParseScopedIdentities(os.Getenv("RUNNER_SCOPED_IDENTITIES")),
 		ScopedKubectlDir:          os.Getenv("SCOPED_KUBECTL_DIR"),
+		ScopedScriptIdentities:    ParseNameSet(os.Getenv("RUNNER_SCOPED_SCRIPT_IDENTITIES")),
+		RunnerServiceAccount:      os.Getenv("RUNNER_SERVICE_ACCOUNT"),
 		// On by default: an image scan runs the target image as its own container,
 		// and the node-local copy it relies on is routinely gone by scan time
 		// (containerd GCs the image record, the workload rolled, a spot node was
@@ -654,6 +663,21 @@ func ParseScopedIdentities(s string) map[string]string {
 				out = map[string]string{}
 			}
 			out[k] = v
+		}
+	}
+	return out
+}
+
+// ParseNameSet parses a comma-separated list of names into a set, skipping
+// empty entries; nil when there are none.
+func ParseNameSet(s string) map[string]struct{} {
+	var out map[string]struct{}
+	for _, name := range strings.Split(s, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			if out == nil {
+				out = map[string]struct{}{}
+			}
+			out[name] = struct{}{}
 		}
 	}
 	return out

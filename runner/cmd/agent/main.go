@@ -758,8 +758,24 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		}
 		runner := podrunner.New(typedKube, cfg.ScannerNamespace, scriptSA, cfg.AccountID)
 		runner.WriteServiceAccount = cfg.ScriptWriteServiceAccount
+		if ids != nil && ids.Split {
+			runner.Scoped = &podrunner.Scoped{
+				ServiceAccount: ids.ScopedServiceAccount,
+				AllowScripts:   cfg.ScopedScriptIdentities,
+				Mint: func(ctx context.Context, name string) error {
+					_, err := ids.ScopedToken(ctx, name)
+					return err
+				},
+			}
+		}
 		rh := podrunner.Handlers(runner)
 		maps.Copy(handlers, rh)
+		// Script pods as a scoped identity with allowScripts: never a light
+		// action and never from the task queue, so only a relay-signed request
+		// runs one; registered everywhere so an undeclared name or an identity
+		// without allowScripts gets a clear refusal.
+		handlers[podrunner.ScopedActionName] = podrunner.ScopedHandler(runner)
+		relayOnlyActions[podrunner.ScopedActionName] = struct{}{}
 		// By trust posture pod_script_run_enricher belongs with pod_bash_enricher
 		// (arbitrary command execution). It is a light action so agents without
 		// the relay's public key keep running database connection tests and

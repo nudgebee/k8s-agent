@@ -787,6 +787,51 @@ jobs:
           expect_fail 'give clusterRules or namespaceRules' --set 'runner.scopedIdentities[0].name=empty'
           render -f /tmp/scoped.yaml --set runner.readOnly=true --set 'runner.scopedIdentities[1].clusterRules[0].verbs={get,list}' >/dev/null \
             || fail "readOnly with read verbs: render failed"
+          # existingServiceAccount: no account or RBAC rendered for it, its
+          # name in the token Role and env; allowScripts names in their own env.
+          cat > /tmp/scoped-existing.yaml <<'EOF'
+          runner:
+            scopedIdentities:
+              - name: ns-a-reader
+                namespaceRules:
+                  ns-a:
+                    - apiGroups: [""]
+                      resources: ["pods"]
+                      verbs: ["get", "list"]
+              - name: platform-ops
+                existingServiceAccount: team-ops
+                allowScripts: true
+          EOF
+          out="$(render -f /tmp/scoped-existing.yaml)" || fail "existing: render failed"
+          got="$(printf '%s\n' "$out" | yq -N 'select(.metadata.labels."app.kubernetes.io/component" == "scoped-identity") | .metadata.name' | grep . | sort -u | tr '\n' ';')"
+          [ "$got" = "nudgebee-agent-scoped-ns-a-reader;" ] || fail "existing: scoped objects [$got]"
+          [ -z "$(printf '%s\n' "$out" | yq -N 'select(.metadata.name == "team-ops") | .kind' | grep .)" ] || fail "existing: rendered an object named team-ops"
+          tokens="$(printf '%s\n' "$out" | yq -N 'select(.kind == "Role" and .metadata.name == "nudgebee-agent-runner-identity-tokens") | .rules[0].resourceNames | join(",")')"
+          case "$tokens" in *nudgebee-agent-scoped-ns-a-reader,team-ops) ;; *) fail "existing: token Role [$tokens]";; esac
+          envs="$(printf '%s\n' "$out" | yq -N 'select(.kind == "Deployment" and .metadata.name == "nudgebee-agent-runner") | .spec.template.spec.containers[0].env[] | select(.name | test("^RUNNER_SCOPED_|^RUNNER_SERVICE_ACCOUNT$")) | .name + "=" + (.value // .valueFrom.fieldRef.fieldPath)' | tr '\n' ';')"
+          [ "$envs" = "RUNNER_SCOPED_IDENTITIES=ns-a-reader=nudgebee-agent-scoped-ns-a-reader,platform-ops=team-ops;RUNNER_SCOPED_SCRIPT_IDENTITIES=platform-ops;RUNNER_SERVICE_ACCOUNT=spec.serviceAccountName;" ] || fail "existing: env [$envs]"
+          [ -z "$(render -f /tmp/scoped.yaml | grep RUNNER_SCOPED_SCRIPT_IDENTITIES)" ] || fail "no allowScripts: script identities env rendered"
+          expect_fail 'takes no clusterRules or namespaceRules' --set 'runner.scopedIdentities[0].name=x' --set 'runner.scopedIdentities[0].existingServiceAccount=team-ops' --set 'runner.scopedIdentities[0].clusterRules[0].verbs[0]=get'
+          expect_fail 'not a valid ServiceAccount name' --set 'runner.scopedIdentities[0].name=x' --set 'runner.scopedIdentities[0].existingServiceAccount=Team_Ops'
+          expect_fail 'set acknowledgeExternalRbac: true' -f /tmp/scoped-existing.yaml --set runner.readOnly=true
+          expect_fail 'applies only with existingServiceAccount' -f /tmp/scoped.yaml --set 'runner.scopedIdentities[0].acknowledgeExternalRbac=true'
+          render -f /tmp/scoped-existing.yaml --set runner.readOnly=true --set 'runner.scopedIdentities[1].acknowledgeExternalRbac=true' >/dev/null \
+            || fail "readOnly with an acknowledged existing account: render failed"
+          # Every ServiceAccount the chart renders, with every optional part on,
+          # must be refused as an existingServiceAccount. A new chart or subchart
+          # account missing from nudgebee-agent.renderedServiceAccounts fails here.
+          accounts="$(render -f /tmp/scoped.yaml --set runner.scriptPods.allowWrite=true | yq -N 'select(.kind == "ServiceAccount") | .metadata.name' | grep . | sort -u)"
+          [ "$(wc -l <<<"$accounts")" -ge 10 ] || fail "reserved loop: only [$accounts] rendered"
+          for sa in $accounts default; do
+            expect_fail 'is an account this chart renders' -f /tmp/scoped.yaml --set runner.scriptPods.allowWrite=true \
+              --set 'runner.scopedIdentities[2].name=x' --set "runner.scopedIdentities[2].existingServiceAccount=$sa"
+          done
+          # Named too, in case a values change stops the render above from showing them.
+          for sa in nudgebee-agent-clickhouse nudgebee-agent-opentelemetry-collector; do
+            expect_fail 'is an account this chart renders' --set 'runner.scopedIdentities[0].name=x' --set "runner.scopedIdentities[0].existingServiceAccount=$sa"
+          done
+          expect_fail 'is an account this chart renders' --set 'opentelemetry-collector.serviceAccount.name=my-collector' \
+            --set 'runner.scopedIdentities[0].name=x' --set 'runner.scopedIdentities[0].existingServiceAccount=my-collector'
           echo 'ok: scoped identities render, and bad input fails the render'
 
       - name: Install kubeconform
