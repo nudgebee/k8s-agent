@@ -3,6 +3,9 @@ vmalert evaluates the alert rules on a cluster without Prometheus: it queries
 the bundled ClickHouse's Prometheus API (clickhouse.timeseries) and posts what
 fires to the runner's /api/v2/alerts. There is no Alertmanager.
 
+It queries as the ClickHouse user nudgebee_vmalert (clickhouse-configmap.yaml),
+whose limits are vmalert.clickhouse, with the admin user's password.
+
 Rules come from two ConfigMaps, each mounted as a rule file:
   <release>.rules            the default rules (rendered here)
   nudgebee-prometheus.rules  rules created in the UI, written by the runner
@@ -83,7 +86,7 @@ spec:
             - -evaluationInterval={{ .Values.vmalert.evaluationInterval }}
             - -configCheckInterval={{ .Values.vmalert.configCheckInterval }}
             - -datasource.url=http://{{ include "nudgebee-agent.clickhouse.servicename" . }}:8123/prometheus
-            - -datasource.basicAuth.username={{ .Values.clickhouse.auth.username | default "default" }}
+            - -datasource.basicAuth.username=nudgebee_vmalert
             - -datasource.basicAuth.passwordFile=/etc/vmalert/clickhouse/password
             - -notifier.url=http://{{ $fullname }}-runner.{{ .Release.Namespace }}.svc
             {{- range .Values.vmalert.extraArgs }}

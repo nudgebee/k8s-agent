@@ -97,6 +97,15 @@
         "evaluationInterval": { "type": "string" },
         "configCheckInterval": { "type": "string" },
         "extraArgs": { "type": "array", "items": { "type": "string" } },
+        "clickhouse": {
+          "type": "object",
+          "properties": {
+            "maxMemoryUsage": { "type": "integer", "minimum": 1 },
+            "maxMemoryUsageForUser": { "type": "integer", "minimum": 1 },
+            "maxConcurrentQueries": { "type": "integer", "minimum": 1 },
+            "maxExecutionTime": { "type": "integer", "minimum": 1 }
+          }
+        },
         "resources": { "type": "object" },
         "nodeSelector": { "type": "object" },
         "affinity": { "type": "object" },
