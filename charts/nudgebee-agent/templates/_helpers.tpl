@@ -353,6 +353,12 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     # unset and re-enable the subsystem.
     - name: MUTATE_ENABLED
       value: {{ if eq .Values.runner.mutateEnabled false }}"false"{{ else }}"true"{{ end }}
+    {{- /* Alert rules from the UI go to the ConfigMap vmalert reads
+         (templates/vmalert.yaml) instead of a PrometheusRule. */}}
+    {{- if (dig "enabled" false (.Values.vmalert | default dict)) }}
+    - name: VMALERT_ENABLED
+      value: "true"
+    {{- end }}
     {{- if .Values.runner.podScriptRunRequireSignature }}
     - name: POD_SCRIPT_RUN_REQUIRE_SIGNATURE
       value: "true"
