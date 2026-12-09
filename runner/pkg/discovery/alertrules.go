@@ -188,7 +188,7 @@ func (c *AlertRulesCollector) Collect(ctx context.Context) error {
 // file does not hide the others' rules.
 func (c *AlertRulesCollector) ruleConfigMapItems(ctx context.Context) ([]any, error) {
 	if c.RuleConfigMapNamespace == "" {
-		// An empty namespace lists every namespace's ConfigMaps.
+		// Skip without a namespace: an empty one would list ConfigMaps in every namespace.
 		return nil, nil
 	}
 	list, err := c.RuleConfigMaps.CoreV1().ConfigMaps(c.RuleConfigMapNamespace).List(ctx, metav1.ListOptions{
