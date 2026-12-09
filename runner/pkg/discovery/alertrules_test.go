@@ -1,8 +1,17 @@
 package discovery
 
 import (
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/nudgebee/nudgebee-agent/pkg/vmalertrules"
+
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -231,5 +240,56 @@ func TestCrdCount(t *testing.T) {
 				t.Errorf("got %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// With vmalert the rule ConfigMaps in the agent namespace are reported as
+// PrometheusRule items; ConfigMaps without the label, or in another namespace,
+// are not.
+func TestAlertRulesCollector_RuleConfigMaps(t *testing.T) {
+	data, _ := vmalertrules.Encode([]any{map[string]any{"name": "g", "rules": []any{map[string]any{"alert": "A", "expr": "1"}}}})
+	labelled := map[string]string{vmalertrules.LabelKey: vmalertrules.LabelValue}
+	cs := k8sfake.NewClientset(
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "nudgebee-prometheus.rules", Namespace: "nb", Labels: labelled},
+			Data: map[string]string{vmalertrules.DataKey: data}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "broken.rules", Namespace: "nb", Labels: labelled},
+			Data: map[string]string{vmalertrules.DataKey: "groups: [unclosed"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "app-config", Namespace: "nb"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "x.rules", Namespace: "other", Labels: labelled},
+			Data: map[string]string{vmalertrules.DataKey: data}},
+	)
+	sink := newCaptureSink(t)
+	c := &AlertRulesCollector{Sink: sink.Sink, RuleConfigMaps: cs, RuleConfigMapNamespace: "nb"}
+	if err := c.Collect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.posts) != 1 {
+		t.Fatalf("posts = %d", len(sink.posts))
+	}
+	payload := sink.posts[0].Data.(map[string]any)
+	items := payload["crd_based_rules"].(map[string]any)["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("items = %v", items)
+	}
+	item := items[0].(map[string]any)
+	if item["metadata"].(map[string]any)["name"] != "nudgebee-prometheus.rules" || item["kind"] != "PrometheusRule" {
+		t.Errorf("item = %v", item)
+	}
+}
+
+// A failed ConfigMap list skips the push: it is a full load, and one without
+// those rules would drop them until the next tick.
+func TestAlertRulesCollector_RuleConfigMapListFails(t *testing.T) {
+	cs := k8sfake.NewClientset()
+	cs.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver down")
+	})
+	sink := newCaptureSink(t)
+	c := &AlertRulesCollector{Sink: sink.Sink, RuleConfigMaps: cs, RuleConfigMapNamespace: "nb"}
+	if err := c.Collect(context.Background()); err == nil {
+		t.Error("want an error")
+	}
+	if len(sink.posts) != 0 {
+		t.Errorf("pushed %d times without the ConfigMap rules", len(sink.posts))
 	}
 }

@@ -58,6 +58,16 @@ type Mutator struct {
 	// lookup). Both nil = use dynamic (one identity). Set via SetIdentityDynamics.
 	ownDynamic, readDynamic dynamic.Interface
 
+	// rulesInConfigMap stores alert rules in vmalert rule ConfigMaps instead
+	// of PrometheusRules (clusters whose metrics are in ClickHouse). Set via
+	// SetAlertRulesInConfigMap.
+	rulesInConfigMap bool
+
+	// ownTyped (the runner's own client) serves the rule ConfigMaps in the
+	// agent's namespace, as ownDynamic serves its PrometheusRules. nil = use
+	// Client. Set via SetOwnClient.
+	ownTyped kubernetes.Interface
+
 	// exec runs commands inside pods (SPDY). Required only by the
 	// rightsize_pvc downsize migration's data-mover pod. Set via SetExec;
 	// nil disables the downsize path (expansion still works).

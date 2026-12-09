@@ -8,8 +8,12 @@ import (
 	"log/slog"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+
 	"github.com/nudgebee/nudgebee-agent/pkg/kube"
 	"github.com/nudgebee/nudgebee-agent/pkg/observability/prometheus"
+	"github.com/nudgebee/nudgebee-agent/pkg/vmalertrules"
 )
 
 // AlertRulesCollector pushes Prometheus alert rules + PrometheusRule CRDs to
@@ -37,6 +41,11 @@ type AlertRulesCollector struct {
 	// SkipPromRules, when set and true, skips /api/v1/rules: the client
 	// points at a backend with no rules API (ClickHouse's PromQL fallback).
 	SkipPromRules func() bool
+	// RuleConfigMaps, when set, lists the vmalert rule ConfigMaps (clusters
+	// whose metrics are in ClickHouse) in RuleConfigMapNamespace. Each is
+	// reported as the PrometheusRule it stands in for, beside the real ones.
+	RuleConfigMaps         kubernetes.Interface
+	RuleConfigMapNamespace string
 }
 
 // Run blocks until ctx is done, emitting an envelope every `interval`. The
@@ -131,6 +140,20 @@ func (c *AlertRulesCollector) Collect(ctx context.Context) error {
 		}
 	}
 
+	if c.RuleConfigMaps != nil {
+		items, err := c.ruleConfigMapItems(ctx)
+		if err != nil {
+			// Skip the push: it is a full load, so one without these rules
+			// would drop them until the next tick.
+			return fmt.Errorf("list vmalert rule ConfigMaps: %w", err)
+		}
+		if len(items) > 0 {
+			crd, _ := payload["crd_based_rules"].(map[string]any)
+			existing, _ := crd["items"].([]any)
+			payload["crd_based_rules"] = map[string]any{"items": append(existing, items...)}
+		}
+	}
+
 	if len(payload) == 0 {
 		logger.Debug("alert_rules: no rules to push this tick")
 		return nil
@@ -158,6 +181,34 @@ func (c *AlertRulesCollector) Collect(ctx context.Context) error {
 		"has_api_rules", payload["api_based_rules"] != nil,
 		"crd_count", crdCount(payload))
 	return nil
+}
+
+// ruleConfigMapItems returns the vmalert rule ConfigMaps as PrometheusRule
+// items. A ConfigMap whose rule file does not parse is skipped, so one broken
+// file does not hide the others' rules.
+func (c *AlertRulesCollector) ruleConfigMapItems(ctx context.Context) ([]any, error) {
+	if c.RuleConfigMapNamespace == "" {
+		// An empty namespace lists every namespace's ConfigMaps.
+		return nil, nil
+	}
+	list, err := c.RuleConfigMaps.CoreV1().ConfigMaps(c.RuleConfigMapNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: vmalertrules.LabelKey + "=" + vmalertrules.LabelValue,
+	})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]any, 0, len(list.Items))
+	for i := range list.Items {
+		item, err := vmalertrules.AsPrometheusRule(&list.Items[i])
+		if err != nil {
+			if c.Logger != nil {
+				c.Logger.Warn("vmalert rule ConfigMap skipped", "name", list.Items[i].Name, "err", err)
+			}
+			continue
+		}
+		items = append(items, item)
+	}
+	return items, nil
 }
 
 // unwrapPromRules decodes the /api/v1/rules response wrapper
