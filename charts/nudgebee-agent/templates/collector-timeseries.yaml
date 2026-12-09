@@ -154,6 +154,11 @@ data:
                 # they write the same series.
                 - target_label: instance
                   replacement: {{ include "nudgebee-agent.fullname" . }}-runner
+                # The job kube-state-metrics' own scrape gets, which alert
+                # rules and query templates select on (job="kube-state-metrics"):
+                # these series stand in for it.
+                - target_label: job
+                  replacement: kube-state-metrics
     processors:
       # Only the metrics the service map reads (runner/pkg/servicemap/queries.go),
       # plus container and node CPU and memory (renamed above) and the runner's
