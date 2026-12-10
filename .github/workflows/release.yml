@@ -2,6 +2,11 @@ name: Release Charts
 
 on:
   workflow_dispatch:
+    inputs:
+      runner_tag:
+        description: "Runner image tag to ship (the Red Hat certified build). Empty: newest build in this commit's history."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -35,6 +40,7 @@ jobs:
         working-directory: ./charts/nudgebee-agent
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUNNER_TAG: ${{ inputs.runner_tag }}
         run: |
           set -euo pipefail
           # The runner image is tagged "<timestamp>_<commit-sha>" and built only
@@ -43,6 +49,17 @@ jobs:
           # commit, so a released chart can never ship a runner image that
           # predates — or isn't part of — its own code. See release-rc.yml for the
           # off-by-one this fixes (rc-5 shipped a pre-#453 runner).
+          # A certified release passes runner_tag, so a runner build that lands
+          # after certification does not replace the certified one.
+          if [ -n "$RUNNER_TAG" ]; then
+            if ! git merge-base --is-ancestor "${RUNNER_TAG##*_}" HEAD; then
+              echo "::error::runner_tag $RUNNER_TAG is not from this release's history."
+              exit 1
+            fi
+            yq -i ".runner.image.tag=\"$RUNNER_TAG\"" values.yaml
+            echo "Pinned runner.image.tag=$RUNNER_TAG (given)"
+            exit 0
+          fi
           picked=""
           while IFS= read -r tag; do
             sha="${tag##*_}"

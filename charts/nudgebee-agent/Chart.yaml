@@ -25,6 +25,8 @@ annotations:
   # Name and provider shown in the OpenShift developer catalog; Red Hat's chart check requires the name.
   charts.openshift.io/name: NudgeBee Agent
   charts.openshift.io/provider: NudgeBee
+  # Oldest OpenShift we support (Kubernetes 1.27). Informational: Helm does not enforce it.
+  charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
   artifacthub.io/license: Apache-2.0
   artifacthub.io/links: |
     - name: Documentation
