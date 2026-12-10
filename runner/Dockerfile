@@ -83,7 +83,7 @@ RUN set -eu; \
 
 # Throwaway stage: bring the CA trust store up to date. Only its files are
 # copied into the final image (never /var/lib/rpm or system binaries).
-FROM registry.access.redhat.com/ubi9@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS pkgs
+FROM registry.access.redhat.com/ubi9@sha256:b53a088876cc7b894a4facb45f9e9833bd13f33c017208932ad24d263314c7b9 AS pkgs
 RUN dnf install -y --setopt=install_weak_deps=false --nodocs ca-certificates \
  && dnf clean all
 
