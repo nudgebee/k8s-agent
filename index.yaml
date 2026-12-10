@@ -10,6 +10,49 @@ entries:
           url: https://github.com/nudgebee/k8s-agent
       charts.openshift.io/name: NudgeBee Agent
       charts.openshift.io/provider: NudgeBee
+      charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
+    apiVersion: v2
+    appVersion: 0.1.33
+    created: "2026-12-10T17:54:16.862341959Z"
+    dependencies:
+    - condition: opentelemetry-collector.enabled
+      name: opentelemetry-collector
+      repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+      version: 0.171.1
+    description: NudgeBee Kubernetes agent — connects your cluster to the NudgeBee
+      backend for observability, cost, and incident automation.
+    digest: 2071c679f2a386a01d28812fe453e1900e7c0f73243aa100cbf409375ec93367
+    home: https://github.com/nudgebee/k8s-agent
+    icon: https://nudgebee-documents.s3.amazonaws.com/images/Nudgebee-logo.png
+    keywords:
+    - kubernetes
+    - observability
+    - opentelemetry
+    - monitoring
+    - clickhouse
+    - kubewatch
+    - sre
+    kubeVersion: '>=1.24.0-0'
+    maintainers:
+    - email: support@nudgebee.com
+      name: NudgeBee
+      url: https://nudgebee.com
+    name: nudgebee-agent
+    sources:
+    - https://github.com/nudgebee/k8s-agent
+    type: application
+    urls:
+    - https://github.com/nudgebee/k8s-agent/releases/download/nudgebee-agent-0.1.33/nudgebee-agent-0.1.33.tgz
+    version: 0.1.33
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/links: |
+        - name: Documentation
+          url: https://docs.nudgebee.com/docs/installation/agent/installation/
+        - name: Source
+          url: https://github.com/nudgebee/k8s-agent
+      charts.openshift.io/name: NudgeBee Agent
+      charts.openshift.io/provider: NudgeBee
     apiVersion: v2
     appVersion: 0.1.33-rc-9
     created: "2026-11-27T10:11:02.765000546Z"
@@ -7825,4 +7868,4 @@ entries:
     urls:
     - https://nudgebee.github.io/k8s-agent/nudgebee-agent-0.0.0.tgz
     version: 0.0.0
-generated: "2026-12-09T10:08:37.83527569Z"
+generated: "2026-12-10T17:54:16.862753382Z"
