@@ -2,7 +2,7 @@ apiVersion: v2
 name: nudgebee-agent
 description: NudgeBee Kubernetes agent — connects your cluster to the NudgeBee backend for observability, cost, and incident automation.
 type: application
-icon: https://nudgebee-documents.s3.amazonaws.com/images/Nudgebee-logo.png
+icon: https://docs.nudgebee.com/img/logo.svg
 home: https://github.com/nudgebee/k8s-agent
 # Matches the "Kubernetes 1.24+" prerequisite. The -0 lets pre-release builds such
 # as v1.27.3-eks-... and OpenShift's own version strings satisfy the range.
