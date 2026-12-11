@@ -694,6 +694,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		}
 		runner := scanners.NewRunner(typedKube, cfg.ScannerNamespace, cfg.ScannerServiceAccount)
 		runner.AutoCopyPullSecrets = cfg.ScannerAutoCopyPullSecrets
+		if cfg.ScannerNodeAccessImagesSet {
+			runner.NodeAccessImages = cfg.ScannerNodeAccessImages
+		}
 		sh := scanners.Handlers(runner)
 		maps.Copy(handlers, sh)
 		// The scanner actions are light actions; schedule_k8s_job and

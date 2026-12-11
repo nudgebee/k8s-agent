@@ -62,6 +62,15 @@ unscannable. To scan them, do one of:
 After the change, start a rescan with **Scan Image** on a workload that uses the image.
 Otherwise one image per registry is retried each day.
 
+### Node benchmark image from a mirror
+
+The CIS node benchmark scan reads the node's Kubernetes config through `hostPID` and
+read-only host path mounts. The agent runs a scan with that access only from an image
+repository in `runner.scannerNodeAccessImages` (default `ghcr.io/nudgebee/kube-bench`;
+tags are ignored). If you mirror the benchmark image to your own registry, add the
+mirror's repository there, or the benchmark scan is refused. An empty list (or `null`)
+refuses every scan with node access.
+
 ## Common settings
 
 | Value | Default | Effect |

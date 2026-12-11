@@ -272,6 +272,14 @@ type Config struct {
 	// the chart's conditional secret-write RBAC; read-only installs force it off.
 	ScannerAutoCopyPullSecrets bool
 
+	// ScannerNodeAccessImages are the image repositories a scan Job may run
+	// with hostPID or a hostPath volume (SCANNER_NODE_ACCESS_IMAGES,
+	// "repo,repo"; tags and digests are ignored). ScannerNodeAccessImagesSet
+	// is false when the variable is unset, and the agent then uses its default
+	// (the CIS node benchmark image); set but empty allows none.
+	ScannerNodeAccessImages    map[string]struct{}
+	ScannerNodeAccessImagesSet bool
+
 	// PodExecEnabled (group D): pod_bash_enricher / pod_script_run_enricher.
 	PodExecEnabled bool
 
@@ -497,6 +505,9 @@ func FromEnv() (*Config, error) {
 	c.ClickHouseLogsDatabase = cmp(os.Getenv("CLICKHOUSE_LOGS_DATABASE"), c.ClickHouseDB)
 	c.ClickHouseReaderMaxConcurrentQueries = envInt("CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES", 0)
 	c.K8sWatchCustomResources, c.K8sWatchCustomResourcesErr = ParseK8sWatchCustomResources(os.Getenv("K8S_WATCH_CUSTOM_RESOURCES"))
+	if v, ok := os.LookupEnv("SCANNER_NODE_ACCESS_IMAGES"); ok {
+		c.ScannerNodeAccessImages, c.ScannerNodeAccessImagesSet = ParseNameSet(v), true
+	}
 	// Azure token endpoint defaults to the tenant-scoped login URL, mirroring
 	// the legacy f-string default (utils.py).
 	if c.AzureTokenEndpoint == "" {

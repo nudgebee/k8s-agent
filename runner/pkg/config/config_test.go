@@ -486,3 +486,33 @@ func TestParseNameSet(t *testing.T) {
 		t.Fatal("empty input must give nil")
 	}
 }
+
+func TestFromEnv_ScannerNodeAccessImages(t *testing.T) {
+	t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
+	t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
+
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ScannerNodeAccessImagesSet {
+		t.Error("unset SCANNER_NODE_ACCESS_IMAGES reported as set")
+	}
+
+	t.Setenv("SCANNER_NODE_ACCESS_IMAGES", " mirror.example.com/kube-bench , ghcr.io/nudgebee/kube-bench ")
+	if c, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{"mirror.example.com/kube-bench": {}, "ghcr.io/nudgebee/kube-bench": {}}
+	if !c.ScannerNodeAccessImagesSet || !reflect.DeepEqual(c.ScannerNodeAccessImages, want) {
+		t.Errorf("images = %v (set %v); want %v", c.ScannerNodeAccessImages, c.ScannerNodeAccessImagesSet, want)
+	}
+
+	t.Setenv("SCANNER_NODE_ACCESS_IMAGES", "")
+	if c, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.ScannerNodeAccessImagesSet || len(c.ScannerNodeAccessImages) != 0 {
+		t.Errorf("empty value: images = %v (set %v); want none, set", c.ScannerNodeAccessImages, c.ScannerNodeAccessImagesSet)
+	}
+}

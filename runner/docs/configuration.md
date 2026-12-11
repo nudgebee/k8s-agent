@@ -193,6 +193,12 @@ Pods the agent starts run under their own accounts, never the runner's (`templat
 | `SCRIPT_SERVICE_ACCOUNT` | `<release>-script` | `pod_script_run_enricher` pods (default `cluster_access: read`; `none` mounts no token) |
 | `SCRIPT_WRITE_SERVICE_ACCOUNT` | `<release>-script-write`, only with `runner.scriptPods.allowWrite` | `cluster_access: write`; such a request needs a valid relay signature |
 
+A scan Job's pod settings are bounded whatever account it runs as. `schedule_k8s_job` refuses a request that asks for a privileged container, the host network, a volume other than `emptyDir` or `hostPath`, a host path outside the node-config paths a CIS benchmark reads (`pkg/scanners/podpolicy.go`), a writable host path mount, or an init container that raises its privileges, binds a host port or reads a Secret or ConfigMap through its environment. The error names the refused setting. A pinned node and running as root inside the container stay allowed.
+
+Node access (`hostPID` or a host path) is allowed only to an image whose repository is in `SCANNER_NODE_ACCESS_IMAGES` (chart `runner.scannerNodeAccessImages`, comma-separated, tags and digests ignored; unset = `ghcr.io/nudgebee/kube-bench`, empty = none), with no init containers. Such a pod runs with every capability dropped except `DAC_OVERRIDE` (to read node config whose file modes would hide it from root) and `allowPrivilegeEscalation: false`, and its host path mounts are recursively read-only where the node supports it. A host path may set no `type` or `Directory`.
+
+What this does not bound: a request with an allowed image still chooses its command, and the node-config paths include `/var/lib/kubelet`, which holds the volumes of every pod on the node. Such a pod also runs as root with hostPID, so it can read the filesystem of a root process on the node that holds no capabilities. Who may send such a request is bounded by the relay signature on `schedule_k8s_job` (see actions.md).
+
 `<release>-script` and `<release>-scanner` share `<release>-script-scanner-read`: cluster-wide get/list/watch (the read-only runner rules), no Secrets, no writes, no exec. `<release>-script-write` is bound to the runner's own ClusterRole. When `SCRIPT_SERVICE_ACCOUNT` is unset (a chart older than the image), script pods fall back to `SCANNER_SERVICE_ACCOUNT` and the agent logs a warning.
 
 ## Deployment

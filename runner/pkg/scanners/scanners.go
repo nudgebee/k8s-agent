@@ -6,8 +6,10 @@
 // api-server constructs a JobSpec (image, args, security context, volumes)
 // and passes it through schedule_k8s_job; the agent enforces hygiene gates
 // (namespace clamp, TTL clamp, BackoffLimit clamp, concurrency cap, log size
-// cap) but never policy. Adding a new scanner tomorrow is a pure api-server
-// change — no agent code, no customer Helm upgrade.
+// cap) and bounds what the pod may touch on the node (podpolicy.go: no
+// privileged containers or host network, only read-only listed host paths).
+// Adding a new scanner is a pure api-server change unless it needs node
+// access beyond that bound.
 //
 // Action surface (registered in handlers.go):
 //   - schedule_k8s_job  : create a Job from a server-supplied JobSpec
@@ -79,6 +81,11 @@ type Runner struct {
 	// registry credentials — scans rely on whatever pull secrets the scanner
 	// ServiceAccount already carries. Set from SCANNER_AUTO_COPY_PULL_SECRETS.
 	AutoCopyPullSecrets bool
+
+	// NodeAccessImages are the image repositories that may run with hostPID or
+	// a hostPath volume (see validatePodSettings). Set from
+	// SCANNER_NODE_ACCESS_IMAGES; NewRunner starts from DefaultNodeAccessImages.
+	NodeAccessImages map[string]struct{}
 }
 
 // NewRunner returns a Runner with the canonical defaults.
@@ -96,6 +103,7 @@ func NewRunner(cs kubernetes.Interface, namespace, serviceAccount string) *Runne
 		DefaultSA:         serviceAccount,
 		MaxConcurrentJobs: defaultMaxConcurrent,
 		LogCapBytes:       defaultLogCapBytes,
+		NodeAccessImages:  DefaultNodeAccessImages,
 	}
 }
 
@@ -131,17 +139,29 @@ func (r *Runner) BuildJob(spec JobSpec, jobName, jobUUID string) *batchv1.Job {
 	if spec.ImagePullPolicy != "" {
 		container.ImagePullPolicy = corev1.PullPolicy(spec.ImagePullPolicy)
 	}
-	// SecurityContext is built only when the server asks for something — privileged
-	// (kube-bench) and/or a specific runAsUser (image_scanner runs as root so
-	// `trivy fs` can read the whole rootfs).
-	if spec.Privileged || spec.RunAsUser != nil {
-		container.SecurityContext = &corev1.SecurityContext{}
-		if spec.Privileged {
-			container.SecurityContext.Privileged = ptr.To(true)
+	// SecurityContext is built only when the server asks for a specific runAsUser
+	// (image_scanner runs as root so trivy can read the whole rootfs). Privileged
+	// and HostNetwork are never copied: validatePodSettings refuses them before
+	// BuildJob runs, and BuildJob does not rely on that.
+	if spec.RunAsUser != nil {
+		container.SecurityContext = &corev1.SecurityContext{RunAsUser: spec.RunAsUser}
+	}
+	// A pod that reaches the node (hostPID, host paths) keeps one capability,
+	// DAC_OVERRIDE, so root can read node config whose file modes would
+	// otherwise hide it (the mounts are read-only, so it grants no writes).
+	// With hostPID, the default set would let a root container open other
+	// containers' processes through /proc; one capability does not, because
+	// that needs every capability the other process holds. DAC_READ_SEARCH is
+	// not used: it allows open_by_handle_at, which reads outside the mount.
+	if nodeAccess(spec) {
+		if container.SecurityContext == nil {
+			container.SecurityContext = &corev1.SecurityContext{}
 		}
-		if spec.RunAsUser != nil {
-			container.SecurityContext.RunAsUser = spec.RunAsUser
+		container.SecurityContext.Capabilities = &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+			Add:  []corev1.Capability{"DAC_OVERRIDE"},
 		}
+		container.SecurityContext.AllowPrivilegeEscalation = ptr.To(false)
 	}
 
 	// Every scan pod runs as the agent's scanner account. A caller-named account
@@ -152,12 +172,27 @@ func (r *Runner) BuildJob(spec JobSpec, jobName, jobUUID string) *batchv1.Job {
 			"requested", spec.ServiceAccount, "using", saName, "job", jobName)
 	}
 
+	// Host path mounts are read-only (validatePodSettings), and recursively so
+	// where the node supports it: a plain read-only bind leaves mounts below
+	// the host path, such as pod volumes under /var/lib/kubelet, writable.
+	hostPathVolumes := map[string]bool{}
+	for _, v := range spec.Volumes {
+		if v.HostPath != nil {
+			hostPathVolumes[v.Name] = true
+		}
+	}
+	container.VolumeMounts = recursiveReadOnly(container.VolumeMounts, hostPathVolumes)
+	var initContainers []corev1.Container
+	for _, c := range spec.InitContainers {
+		c.VolumeMounts = recursiveReadOnly(c.VolumeMounts, hostPathVolumes)
+		initContainers = append(initContainers, c)
+	}
+
 	podSpec := corev1.PodSpec{
 		RestartPolicy:      corev1.RestartPolicyNever,
-		InitContainers:     spec.InitContainers,
+		InitContainers:     initContainers,
 		Containers:         []corev1.Container{container},
 		HostPID:            spec.HostPID,
-		HostNetwork:        spec.HostNetwork,
 		NodeName:           spec.NodeName,
 		NodeSelector:       spec.NodeSelector,
 		ServiceAccountName: saName,
@@ -206,6 +241,23 @@ func (r *Runner) BuildJob(spec JobSpec, jobName, jobUUID string) *batchv1.Job {
 			},
 		},
 	}
+}
+
+// recursiveReadOnly returns mounts with RecursiveReadOnly set to IfPossible on
+// every read-only mount of a host path volume. IfPossible falls back to a plain
+// read-only mount on nodes whose runtime cannot do it.
+func recursiveReadOnly(mounts []corev1.VolumeMount, hostPathVolumes map[string]bool) []corev1.VolumeMount {
+	if len(mounts) == 0 {
+		return mounts
+	}
+	out := make([]corev1.VolumeMount, len(mounts))
+	for i, m := range mounts {
+		if hostPathVolumes[m.Name] && m.ReadOnly {
+			m.RecursiveReadOnly = ptr.To(corev1.RecursiveReadOnlyIfPossible)
+		}
+		out[i] = m
+	}
+	return out
 }
 
 // makeJobName returns "<prefix>-<8-hex>". Prefix is sanitized so an attacker
