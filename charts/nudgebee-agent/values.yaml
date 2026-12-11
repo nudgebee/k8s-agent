@@ -1164,6 +1164,48 @@ clickhouse:
           annotations:
             summary: "ClickHouse disk {{ $labels.disk }} is over 90% full"
             description: "ClickHouse stops accepting logs, traces and metrics at 95%. Enlarge the volume or shorten the retention."
+# Evaluates the alert rules where the cluster has no Prometheus: vmalert queries
+# the bundled ClickHouse's Prometheus API (clickhouse.timeseries) and sends what
+# fires straight to the runner (/api/v2/alerts). No Alertmanager is involved.
+# Needs opentelemetry-collector.enabled and clickhouse.timeseries.enabled, and
+# must stay off where a Prometheus already evaluates these rules: with it on,
+# the default rules move from the PrometheusRule to the <release>.rules
+# ConfigMap, and rules created in the UI go to the nudgebee-prometheus.rules
+# ConfigMap (the runner's VMALERT_ENABLED). vmalert rereads both files every
+# configCheckInterval. The ClickHouse self-monitoring rules are not included:
+# their metrics are not in ClickHouse.
+vmalert:
+  enabled: false
+  image:
+    repository: victoriametrics/vmalert
+    tag: v1.157.0
+  imagePullPolicy: IfNotPresent
+  # Added to global.imagePullSecrets for this pod. Names or {name: ...} entries.
+  imagePullSecrets: []
+  # How often every rule is evaluated, and how often the rule files are reread.
+  evaluationInterval: 30s
+  configCheckInterval: 30s
+  # More vmalert flags, e.g. ["-loggerLevel=WARN"].
+  extraArgs: []
+  # Limits of the ClickHouse user vmalert queries as (nudgebee_vmalert), so
+  # rule queries can't take the memory or query slots the collector's inserts
+  # and the runner need. A rule whose query passes them fails to evaluate
+  # rather than slowing ClickHouse. Sized for the default 2000Mi ClickHouse,
+  # next to clickhouse.reader's caps: raise them with the pod's limit.
+  clickhouse:
+    maxMemoryUsage: 300000000         # bytes per query
+    maxMemoryUsageForUser: 400000000  # bytes for all of vmalert's queries at once
+    maxConcurrentQueries: 4
+    maxExecutionTime: 25              # seconds; below evaluationInterval
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
 alertmanager:
   create_nb_default_rules: true
   # --------------------------------------------------------------------------

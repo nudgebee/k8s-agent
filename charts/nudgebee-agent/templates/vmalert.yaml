@@ -1,0 +1,168 @@
+{{- /*
+vmalert evaluates the alert rules on a cluster without Prometheus: it queries
+the bundled ClickHouse's Prometheus API (clickhouse.timeseries) and posts what
+fires to the runner's /api/v2/alerts. There is no Alertmanager.
+
+It queries as the ClickHouse user nudgebee_vmalert (clickhouse-configmap.yaml),
+whose limits are vmalert.clickhouse, with the admin user's password.
+
+Rules come from two ConfigMaps, each mounted as a rule file:
+  <release>.rules            the default rules (rendered here)
+  nudgebee-prometheus.rules  rules created in the UI, written by the runner
+                             (VMALERT_ENABLED). Mounted optional: it does not
+                             exist until the first rule is created.
+Both carry nudgebee.io/vmalert-rules=true, the label the runner edits and
+reports rule ConfigMaps by. vmalert rereads the files every configCheckInterval,
+so a rule change needs no restart.
+
+Not done here: vmalert keeps no alert state across a restart. After one, a
+firing alert fires again once its `for` has passed, and the runner keeps it on
+the same event.
+*/ -}}
+{{- if (dig "enabled" false (.Values.vmalert | default dict)) }}
+{{- if not (include "nudgebee-agent.clickhouse.installed" .) }}
+{{- fail "\n\n[ERROR] vmalert.enabled needs the bundled ClickHouse (opentelemetry-collector.enabled=true): vmalert queries its Prometheus API.\n" }}
+{{- end }}
+{{- if not (dig "timeseries" "enabled" false .Values.clickhouse) }}
+{{- fail "\n\n[ERROR] vmalert.enabled needs clickhouse.timeseries.enabled=true: without it ClickHouse holds no metrics and serves no Prometheus API to query.\n" }}
+{{- end }}
+{{- $fullname := include "nudgebee-agent.fullname" . }}
+{{- if .Values.alertmanager.create_nb_default_rules }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}.rules
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nudgebee-agent.labels" . | nindent 4 }}
+    component: prometheus-rules
+    nudgebee.io/vmalert-rules: "true"
+data:
+  rules.yaml: |
+    groups:
+      {{- include "nudgebee-agent.defaultRuleGroups" . | nindent 6 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-vmalert
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nudgebee-agent.labels" . | nindent 4 }}
+    component: vmalert
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "nudgebee-agent.selectorLabels" . | nindent 6 }}
+      component: vmalert
+  template:
+    metadata:
+      {{- with .Values.globalConfig.custom_annotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "nudgebee-agent.labels" . | nindent 8 }}
+        component: vmalert
+    spec:
+      automountServiceAccountToken: false
+      {{- with include "nudgebee-agent.imagePullSecrets" (dict "secrets" .Values.vmalert.imagePullSecrets "root" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- if not (include "nudgebee-agent.isOpenShift" .) }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+      {{- end }}
+      containers:
+        - name: vmalert
+          image: "{{ .Values.vmalert.image.repository }}:{{ .Values.vmalert.image.tag }}"
+          imagePullPolicy: {{ .Values.vmalert.imagePullPolicy }}
+          args:
+            - -rule=/rules/*/rules.yaml
+            - -evaluationInterval={{ .Values.vmalert.evaluationInterval }}
+            - -configCheckInterval={{ .Values.vmalert.configCheckInterval }}
+            - -datasource.url=http://{{ include "nudgebee-agent.clickhouse.servicename" . }}:8123/prometheus
+            - -datasource.basicAuth.username=nudgebee_vmalert
+            - -datasource.basicAuth.passwordFile=/etc/vmalert/clickhouse/password
+            - -notifier.url=http://{{ $fullname }}-runner.{{ .Release.Namespace }}.svc
+            {{- range .Values.vmalert.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8880
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.vmalert.resources | nindent 12 }}
+          volumeMounts:
+            - name: default-rules
+              mountPath: /rules/defaults
+              readOnly: true
+            - name: user-rules
+              mountPath: /rules/user
+              readOnly: true
+            - name: clickhouse-password
+              mountPath: /etc/vmalert/clickhouse
+              readOnly: true
+      volumes:
+        - name: default-rules
+          configMap:
+            name: {{ $fullname }}.rules
+            optional: true
+        - name: user-rules
+          configMap:
+            name: nudgebee-prometheus.rules
+            optional: true
+        - name: clickhouse-password
+          secret:
+            secretName: {{ include "nudgebee-agent.clickhouse.secretName" . }}
+            items:
+              - key: {{ include "nudgebee-agent.clickhouse.secretKey" . }}
+                path: password
+      {{- with .Values.vmalert.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.vmalert.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.vmalert.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-vmalert
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nudgebee-agent.labels" . | nindent 4 }}
+    component: vmalert
+spec:
+  selector:
+    {{- include "nudgebee-agent.selectorLabels" . | nindent 4 }}
+    component: vmalert
+  ports:
+    - name: http
+      port: 8880
+      targetPort: http
+{{- end }}

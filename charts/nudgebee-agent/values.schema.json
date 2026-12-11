@@ -83,6 +83,34 @@
         "createPrivilegedScc": { "type": "boolean" }
       }
     },
-    "tests": { "type": "object", "properties": { "image": { "type": "string" } } }
+    "tests": { "type": "object", "properties": { "image": { "type": "string" } } },
+    "vmalert": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": {
+          "type": "object",
+          "properties": { "repository": { "type": "string" }, "tag": { "type": "string" } }
+        },
+        "imagePullPolicy": { "type": "string" },
+        "imagePullSecrets": { "type": "array" },
+        "evaluationInterval": { "type": "string" },
+        "configCheckInterval": { "type": "string" },
+        "extraArgs": { "type": "array", "items": { "type": "string" } },
+        "clickhouse": {
+          "type": "object",
+          "properties": {
+            "maxMemoryUsage": { "type": "integer", "minimum": 1 },
+            "maxMemoryUsageForUser": { "type": "integer", "minimum": 1 },
+            "maxConcurrentQueries": { "type": "integer", "minimum": 1 },
+            "maxExecutionTime": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "resources": { "type": "object" },
+        "nodeSelector": { "type": "object" },
+        "affinity": { "type": "object" },
+        "tolerations": { "type": "array" }
+      }
+    }
   }
 }

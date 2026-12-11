@@ -68,6 +68,8 @@ jobs:
           # references, so render the collector-off variant too and check it.
           helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent \
             --set opentelemetry-collector.enabled=false > /tmp/rendered-no-otel.yaml
+          helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent \
+            --set vmalert.enabled=true --set clickhouse.timeseries.enabled=true > /tmp/rendered-vmalert.yaml
 
       # Guards a whole bug class: a workload referencing a Secret/ConfigMap the
       # release does not create. kubelet cannot resolve the reference, so the pod
@@ -78,7 +80,7 @@ jobs:
       - name: Assert no workload references a Secret/ConfigMap the release omits
         run: |
           pip install pyyaml
-          python - /tmp/rendered.yaml /tmp/rendered-no-otel.yaml <<'PY'
+          python - /tmp/rendered.yaml /tmp/rendered-no-otel.yaml /tmp/rendered-vmalert.yaml <<'PY'
           import sys, yaml
 
           POD_OWNERS = {'Deployment', 'DaemonSet', 'StatefulSet', 'Job', 'CronJob', 'ReplicaSet'}
@@ -498,6 +500,8 @@ jobs:
           assert {"source_labels": ["__meta_kubernetes_pod_label_app"], "regex": "nudgebee-agent-runner", "action": "keep"} in ks["relabel_configs"], ks
           assert {"source_labels": ["__meta_kubernetes_pod_ip"], "target_label": "__address__", "replacement": "$$1:5000"} in ks["relabel_configs"], ks
           assert {"target_label": "instance", "replacement": "nudgebee-agent-runner"} in ks["relabel_configs"], ks
+          # Labelled as the series of kube-state-metrics itself, which rules select on.
+          assert {"target_label": "job", "replacement": "kube-state-metrics"} in ks["relabel_configs"], ks
           for name in ("kube_pod_container_resource_requests", "kube_pod_owner", "kube_node_status_allocatable"):
               assert kept(name), name
           runner = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
@@ -589,6 +593,79 @@ jobs:
             fail "empty global.clickhouseWaitImage rendered"
           fi
           echo 'ok: collector waits for ClickHouse'
+
+      # vmalert (templates/vmalert.yaml) evaluates the rules where there is no
+      # Prometheus. With it on, the default rules move from the PrometheusRule to
+      # a ConfigMap (never both, or every alert fires twice), the runner writes
+      # UI rules to ConfigMaps, and vmalert queries ClickHouse and posts to the
+      # runner. With it off, nothing of it renders.
+      - name: Assert vmalert
+        run: |
+          python - <<'PY'
+          import subprocess, yaml
+          def render(*args):
+              out = subprocess.run(["helm", "template", "nudgebee-agent", "charts/nudgebee-agent",
+                                    "--namespace", "nudgebee-agent", "--set", "enablePrometheusStack=true", *args],
+                                   capture_output=True, text=True)
+              return out, [d for d in yaml.safe_load_all(out.stdout) if d] if out.returncode == 0 else []
+          def find(docs, kind, name):
+              return next((d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name), None)
+          def runner_env(docs):
+              c = find(docs, "Deployment", "nudgebee-agent-runner")["spec"]["template"]["spec"]["containers"][0]
+              return {e["name"]: e.get("value") for e in c.get("env", [])}
+
+          _, off = render()
+          assert find(off, "PrometheusRule", "nudgebee-agent.rules"), "default PrometheusRule missing with vmalert off"
+          assert not any(d["metadata"]["name"].endswith("-vmalert") for d in off), "vmalert rendered while off"
+          assert find(off, "ConfigMap", "nudgebee-agent.rules") is None, "rule ConfigMap rendered while off"
+          assert "VMALERT_ENABLED" not in runner_env(off)
+          assert "VMALERT_URL" not in runner_env(off)
+
+          # helm upgrade --reuse-values from a release older than vmalert has
+          # no vmalert key: it must render as if vmalert were off.
+          out, null = render("--set", "vmalert=null")
+          assert out.returncode == 0, out.stderr[-300:]
+          assert find(null, "PrometheusRule", "nudgebee-agent.rules"), "default PrometheusRule missing with vmalert=null"
+          assert not any(d["metadata"]["name"].endswith("-vmalert") for d in null), "vmalert rendered with vmalert=null"
+          assert "VMALERT_ENABLED" not in runner_env(null)
+
+          _, on = render("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true")
+          assert find(on, "PrometheusRule", "nudgebee-agent.rules") is None, "default rules rendered twice"
+          cm = find(on, "ConfigMap", "nudgebee-agent.rules")
+          assert cm["metadata"]["labels"]["nudgebee.io/vmalert-rules"] == "true", cm["metadata"]["labels"]
+          prom = find(off, "PrometheusRule", "nudgebee-agent.rules")["spec"]["groups"]
+          assert yaml.safe_load(cm["data"]["rules.yaml"])["groups"] == prom, "ConfigMap rules differ from the PrometheusRule's"
+          spec = find(on, "Deployment", "nudgebee-agent-vmalert")["spec"]["template"]["spec"]
+          args = spec["containers"][0]["args"]
+          for want in ("-rule=/rules/*/rules.yaml",
+                       "-datasource.url=http://nudgebee-agent-clickhouse:8123/prometheus",
+                       "-datasource.basicAuth.passwordFile=/etc/vmalert/clickhouse/password",
+                       "-notifier.url=http://nudgebee-agent-runner.nudgebee-agent.svc"):
+              assert want in args, (want, args)
+          vols = {v["name"]: v for v in spec["volumes"]}
+          assert vols["user-rules"]["configMap"] == {"name": "nudgebee-prometheus.rules", "optional": True}, vols["user-rules"]
+          assert vols["clickhouse-password"]["secret"]["secretName"] == "nudgebee-agent-clickhouse"
+          assert runner_env(on).get("VMALERT_ENABLED") == "true"
+          svc = find(on, "Service", "nudgebee-agent-vmalert")
+          assert runner_env(on).get("VMALERT_URL") == "http://nudgebee-agent-vmalert.nudgebee-agent.svc:%d" % svc["spec"]["ports"][0]["port"], runner_env(on).get("VMALERT_URL")
+
+          # vmalert queries as its own limited ClickHouse user, never the admin.
+          assert "-datasource.basicAuth.username=nudgebee_vmalert" in args, args
+          users = find(on, "ConfigMap", "nudgebee-agent-clickhouse-users")["data"]
+          xml = users["30_vmalert_user.xml"]
+          for want in ("<readonly>2</readonly>", "<enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>",
+                       "<max_memory_usage>300000000</max_memory_usage>", "<max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>",
+                       "<constraints>", "GRANT SELECT, CREATE TEMPORARY TABLE ON *.*", '<password from_env="CLICKHOUSE_ADMIN_PASSWORD"/>'):
+              assert want in xml, want
+          assert "30_vmalert_user.xml" not in find(off, "ConfigMap", "nudgebee-agent-clickhouse-users")["data"], "vmalert user rendered while off"
+
+          for args, want in ((("--set", "vmalert.enabled=true"), "clickhouse.timeseries.enabled=true"),
+                             (("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",
+                               "--set", "opentelemetry-collector.enabled=false"), "bundled ClickHouse")):
+              out, _ = render(*args)
+              assert out.returncode != 0 and want in out.stderr, (args, out.stderr[-300:])
+          print("ok: vmalert")
+          PY
 
       # logs.collection is the one switch for where container logs go. node-agent
       # points the node-agent's log push at the bundled collector and is the only
@@ -847,4 +924,4 @@ jobs:
             -schema-location default \
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
             -skip SecurityContextConstraints \
-            /tmp/rendered.yaml /tmp/rendered-no-otel.yaml
+            /tmp/rendered.yaml /tmp/rendered-no-otel.yaml /tmp/rendered-vmalert.yaml

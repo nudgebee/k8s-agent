@@ -82,6 +82,7 @@ refuses every scan with node access.
 | `global.storageClass` | `""` | StorageClass for the chart's volumes |
 | `nodeAgent.enabled` | `true` | Per-node logs, traces and profiles collector |
 | `openshift.enabled` | `false` | Create the OpenShift resources |
+| `vmalert.enabled` | `false` | Evaluate the alert rules on the bundled ClickHouse, for clusters without Prometheus. Needs `clickhouse.timeseries.enabled` |
 | `tests.image` | UBI 9 minimal | Image of the `helm test` pod |
 
 All settings are in `values.yaml`. Full guide: <https://docs.nudgebee.com/docs/installation/agent/installation/>
