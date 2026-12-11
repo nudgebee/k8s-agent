@@ -375,8 +375,7 @@ func (r *Runner) waitAndReadLogs(ctx context.Context, ns, name string, timeout t
 func scriptExitCode(pod *corev1.Pod) *int32 {
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.Name == scriptContainerName && cs.State.Terminated != nil {
-			code := cs.State.Terminated.ExitCode
-			return &code
+			return ptr.To(cs.State.Terminated.ExitCode)
 		}
 	}
 	return nil
