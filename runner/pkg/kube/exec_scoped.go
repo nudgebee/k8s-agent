@@ -197,15 +197,16 @@ func validateScopedSegment(args []string) error {
 }
 
 // checkScopedFlags refuses the flags in scopedRefusedLongFlags and
-// scopedRefusedShorthands in every spelling (`--filename=x`, `-f x`, `-fx`,
-// `-f/x`, clustered `-Rf x`), and `--`, after which kubectl stops reading
-// flags.
+// scopedRefusedShorthands in every spelling (`--filename=x`, `--patch_file=x`,
+// `-f x`, `-fx`, `-f/x`, clustered `-Rf x`), and `--`, after which kubectl
+// stops reading flags.
 func checkScopedFlags(args []string) error {
 	for _, a := range args {
 		if a == "--" {
 			return errors.New("kubectl: `--` is not allowed for a scoped identity")
 		}
 		if strings.HasPrefix(a, "--") {
+			a = normalizeFlag(a)
 			for _, f := range scopedRefusedLongFlags {
 				if a == f || strings.HasPrefix(a, f+"=") {
 					return fmt.Errorf("kubectl: flag %s is not available to a scoped identity (no local files; give values inline)", f)
