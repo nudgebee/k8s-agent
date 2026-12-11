@@ -11,6 +11,7 @@ package kubestate
 import (
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +118,12 @@ var (
 		"namespace", "pod", "uid", "phase")
 	podReady = desc("kube_pod_status_ready", "Describes whether the pod is ready to serve requests.",
 		"namespace", "pod", "uid", "condition")
+	podDeletionTimestamp = desc("kube_pod_deletion_timestamp", "Unix deletion timestamp",
+		"namespace", "pod", "uid")
+	podStatusReason = desc("kube_pod_status_reason", "The pod status reasons",
+		"namespace", "pod", "uid", "reason")
+	podDisruptionReason = desc("kube_pod_status_disruption_reason", "The pod disruption condition reason",
+		"namespace", "pod", "uid", "reason")
 	containerRequests = desc("kube_pod_container_resource_requests", "The number of requested request resource by a container.",
 		"namespace", "pod", "uid", "container", "node", "resource", "unit")
 	containerLimits = desc("kube_pod_container_resource_limits", "The number of requested limit resource by a container.",
@@ -170,7 +177,7 @@ var (
 )
 
 var allDescs = []*prometheus.Desc{
-	podInfo, podOwner, podPhase, podReady, containerRequests, containerLimits, containerRestarts, containerLastTerminated,
+	podInfo, podOwner, podPhase, podReady, podDeletionTimestamp, podStatusReason, podDisruptionReason, containerRequests, containerLimits, containerRestarts, containerLastTerminated,
 	replicaSetOwner, replicaSetSpecReplicas, replicaSetReadyReplicas, jobOwner,
 	deploymentSpecReplicas, deploymentReplicas, deploymentReadyReplicas, deploymentAvailableReplicas,
 	statefulSetReplicas, statefulSetReadyReplicas, daemonSetDesired, daemonSetReady,
@@ -298,6 +305,18 @@ func collectPod(ch chan<- prometheus.Metric, p *corev1.Pod) {
 			gauge(ch, podPhase, boolValue(phase == ph), ns, name, uid, string(ph))
 		}
 	}
+	// A zero time is no deletion: it would read as 1970 and look stuck.
+	if t := p.DeletionTimestamp; t != nil && !t.IsZero() {
+		gauge(ch, podDeletionTimestamp, float64(t.Unix()), ns, name, uid)
+	}
+	for _, reason := range statusReasons(p) {
+		gauge(ch, podStatusReason, 1, ns, name, uid, reason)
+	}
+	for _, cond := range p.Status.Conditions {
+		if cond.Type == corev1.DisruptionTarget {
+			gauge(ch, podDisruptionReason, 1, ns, name, uid, disruptionReason(cond.Reason))
+		}
+	}
 	for _, cond := range p.Status.Conditions {
 		if cond.Type != corev1.PodReady {
 			continue
@@ -323,6 +342,51 @@ func collectPod(ch chan<- prometheus.Metric, p *corev1.Pod) {
 			gauge(ch, containerLastTerminated, 1, ns, name, uid, cs.Name, t.Reason)
 		}
 	}
+}
+
+// podStatusReasons are the reasons kube_pod_status_reason reports, as in
+// kube-state-metrics v2.21. A pod's own status.reason outside this list is
+// reported as Other.
+var podStatusReasons = []string{"Evicted", "NodeAffinity", "NodeLost", "OutOfcpu", "OutOfmemory", "PreemptionByScheduler",
+	"SchedulingGated", "Shutdown", "TerminationByKubelet", "TopologyAffinityError", "UnexpectedAdmissionError"}
+
+// statusReasons returns the podStatusReasons the pod, one of its conditions or
+// one of its terminated containers gives, in one pass over the pod, plus
+// Other for an unlisted status.reason. Like kube-state-metrics v2.20+, only
+// these are reported, each as 1.
+func statusReasons(p *corev1.Pod) []string {
+	given := map[string]bool{p.Status.Reason: true}
+	for _, c := range p.Status.Conditions {
+		given[c.Reason] = true
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		if t := cs.State.Terminated; t != nil {
+			given[t.Reason] = true
+		}
+	}
+	var out []string
+	for _, r := range podStatusReasons {
+		if given[r] {
+			out = append(out, r)
+		}
+	}
+	if p.Status.Reason != "" && !slices.Contains(podStatusReasons, p.Status.Reason) {
+		out = append(out, "Other")
+	}
+	return out
+}
+
+// podDisruptionReasons are the DisruptionTarget condition reasons
+// kube_pod_status_disruption_reason reports, as in kube-state-metrics v2.21.
+// DeletionByTaintManager is the one Kubernetes gives a pod it evicts from an
+// unreachable node.
+var podDisruptionReasons = []string{"PreemptionByScheduler", "DeletionByTaintManager", "EvictionByEvictionAPI", "DeletionByPodGC", "TerminationByKubelet"}
+
+func disruptionReason(reason string) string {
+	if slices.Contains(podDisruptionReasons, reason) {
+		return reason
+	}
+	return "Other"
 }
 
 func collectReplicaSet(ch chan<- prometheus.Metric, rs *appsv1.ReplicaSet) {

@@ -116,6 +116,76 @@ func TestPodSeries(t *testing.T) {
 	}
 }
 
+// The series the default KubePodStuckTerminating rule reads: a deletion time
+// for a pod being deleted, and reason series (1 only) for the reasons that
+// exclude a pod from it, named as kube-state-metrics v2.21 names them.
+func TestPodDeletionAndStatusReason(t *testing.T) {
+	deleted := metav1.Unix(1_700_000_000, 0)
+	zero := metav1.Time{}
+	terminated := func(reason string) corev1.ContainerState {
+		return corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: reason}}
+	}
+	disruption := func(reason string) corev1.PodCondition {
+		return corev1.PodCondition{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: reason}
+	}
+	pods := []runtime.Object{
+		// The pod the rule alerts on: being deleted, no excluding reason.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "stuck", UID: "u1", DeletionTimestamp: &deleted},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		// Evicted from an unreachable node, as Kubernetes does it now: a
+		// disruption reason, not a status reason.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "tainted", UID: "u2", DeletionTimestamp: &deleted},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{disruption("DeletionByTaintManager")}}},
+		// The reason older Kubernetes set on the pod itself.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "lost", UID: "u3"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, Reason: "NodeLost"}},
+		// Reasons from a terminated container count; init and ephemeral
+		// containers don't, as in kube-state-metrics.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "containers", UID: "u4"},
+			Status: corev1.PodStatus{Phase: corev1.PodFailed,
+				ContainerStatuses:          []corev1.ContainerStatus{{Name: "app", State: terminated("OutOfmemory")}},
+				InitContainerStatuses:      []corev1.ContainerStatus{{Name: "init", State: terminated("UnexpectedAdmissionError")}},
+				EphemeralContainerStatuses: []corev1.ContainerStatus{{Name: "debug", State: terminated("Shutdown")}}}},
+		// A zero deletion time is no deletion.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "zero", UID: "u5", DeletionTimestamp: &zero},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning}},
+		// An unlisted status reason and an unlisted disruption reason are Other.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "odd", UID: "u6"},
+			Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "SomethingNew", Conditions: []corev1.PodCondition{disruption("SomethingElse")}}},
+	}
+	got := gather(t, pods...)
+
+	expect(t, got, "kube_pod_deletion_timestamp{namespace=ns,pod=stuck,uid=u1}", 1_700_000_000)
+	expect(t, got, "kube_pod_deletion_timestamp{namespace=ns,pod=tainted,uid=u2}", 1_700_000_000)
+	expect(t, got, "kube_pod_status_disruption_reason{namespace=ns,pod=tainted,reason=DeletionByTaintManager,uid=u2}", 1)
+	expect(t, got, "kube_pod_status_reason{namespace=ns,pod=lost,reason=NodeLost,uid=u3}", 1)
+	expect(t, got, "kube_pod_status_reason{namespace=ns,pod=containers,reason=OutOfmemory,uid=u4}", 1)
+	expect(t, got, "kube_pod_status_reason{namespace=ns,pod=odd,reason=Other,uid=u6}", 1)
+	expect(t, got, "kube_pod_status_disruption_reason{namespace=ns,pod=odd,reason=Other,uid=u6}", 1)
+
+	var reasons, disruptions []string
+	for k := range got {
+		switch {
+		case strings.HasPrefix(k, "kube_pod_status_reason{"):
+			reasons = append(reasons, k)
+		case strings.HasPrefix(k, "kube_pod_status_disruption_reason{"):
+			disruptions = append(disruptions, k)
+		}
+		if strings.HasPrefix(k, "kube_pod_deletion_timestamp{") && (strings.Contains(k, "pod=zero") || strings.Contains(k, "pod=lost")) {
+			t.Errorf("deletion time reported for a pod not being deleted: %s", k)
+		}
+	}
+	// Only reasons a pod gives are reported: none for the stuck pod, none
+	// from init or ephemeral containers, and DeletionByTaintManager only as
+	// a disruption reason.
+	if len(reasons) != 3 {
+		t.Errorf("want 3 status reason series, got %d: %v", len(reasons), reasons)
+	}
+	if len(disruptions) != 2 {
+		t.Errorf("want 2 disruption reason series, got %d: %v", len(disruptions), disruptions)
+	}
+}
+
 func TestOwnersAndWorkloads(t *testing.T) {
 	rs := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "web-7d9",
