@@ -619,6 +619,7 @@ jobs:
           assert not any(d["metadata"]["name"].endswith("-vmalert") for d in off), "vmalert rendered while off"
           assert find(off, "ConfigMap", "nudgebee-agent.rules") is None, "rule ConfigMap rendered while off"
           assert "VMALERT_ENABLED" not in runner_env(off)
+          assert "VMALERT_URL" not in runner_env(off)
 
           # helm upgrade --reuse-values from a release older than vmalert has
           # no vmalert key: it must render as if vmalert were off.
@@ -645,6 +646,8 @@ jobs:
           assert vols["user-rules"]["configMap"] == {"name": "nudgebee-prometheus.rules", "optional": True}, vols["user-rules"]
           assert vols["clickhouse-password"]["secret"]["secretName"] == "nudgebee-agent-clickhouse"
           assert runner_env(on).get("VMALERT_ENABLED") == "true"
+          svc = find(on, "Service", "nudgebee-agent-vmalert")
+          assert runner_env(on).get("VMALERT_URL") == "http://nudgebee-agent-vmalert.nudgebee-agent.svc:%d" % svc["spec"]["ports"][0]["port"], runner_env(on).get("VMALERT_URL")
 
           # vmalert queries as its own limited ClickHouse user, never the admin.
           assert "-datasource.basicAuth.username=nudgebee_vmalert" in args, args

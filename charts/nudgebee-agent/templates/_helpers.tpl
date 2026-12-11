@@ -358,6 +358,10 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     {{- if (dig "enabled" false (.Values.vmalert | default dict)) }}
     - name: VMALERT_ENABLED
       value: "true"
+    {{- /* The runner polls vmalert and raises an event when rules are not
+         being evaluated. */}}
+    - name: VMALERT_URL
+      value: http://{{ include "nudgebee-agent.fullname" . }}-vmalert.{{ .Release.Namespace }}.svc:8880
     {{- end }}
     {{- if .Values.runner.podScriptRunRequireSignature }}
     - name: POD_SCRIPT_RUN_REQUIRE_SIGNATURE
