@@ -359,6 +359,15 @@ runner:
   # (runnerServiceAccount.imagePullSecrets).
   # runner.readOnly=true forces it off regardless of this setting.
   scannerAutoCopyPullSecrets: false
+  # Image repositories (tag and digest ignored) a scan Job may run with node
+  # access: hostPID and read-only mounts of the node's Kubernetes config
+  # paths, which the CIS node benchmark needs. A scan request with node access
+  # and any other image is refused, and such pods run with only the
+  # DAC_OVERRIDE capability.
+  # Installs that mirror the benchmark image to their own registry list the
+  # mirror here. An empty list (or null) refuses every node-access scan.
+  scannerNodeAccessImages:
+    - ghcr.io/nudgebee/kube-bench
   # Let the agent report Helm releases (chart, version, kubeVersion, status) for
   # the Kubernetes upgrade compatibility check. Helm stores each release in a
   # Secret, so this grants `list` on secrets in every namespace — RBAC cannot

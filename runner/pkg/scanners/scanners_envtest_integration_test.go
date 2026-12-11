@@ -79,15 +79,19 @@ func TestPrimitives_RealAPIServer(t *testing.T) {
 		}
 	})
 
-	t.Run("ScheduleJob_PrivilegedSpecAccepted", func(t *testing.T) {
+	t.Run("ScheduleJob_NodeBenchmarkSpecAccepted", func(t *testing.T) {
 		out, err := r.handleScheduleJob(ctx, map[string]any{
 			"spec": map[string]any{
-				"name_prefix":  "kube-bench",
-				"image":        "aquasec/kube-bench:v0.10.4",
-				"args":         []any{"--json"},
-				"privileged":   true,
-				"host_pid":     true,
-				"host_network": true,
+				"name_prefix": "kube-bench",
+				"image":       "ghcr.io/nudgebee/kube-bench:v0.16.0-nb2",
+				"args":        []any{"--json"},
+				"host_pid":    true,
+				"volumes": []any{
+					map[string]any{"name": "etc-kubernetes", "hostPath": map[string]any{"path": "/etc/kubernetes"}},
+				},
+				"volume_mounts": []any{
+					map[string]any{"name": "etc-kubernetes", "mountPath": "/etc/kubernetes", "readOnly": true},
+				},
 			},
 		})
 		if err != nil {
@@ -105,9 +109,21 @@ func TestPrimitives_RealAPIServer(t *testing.T) {
 		if !created.Spec.Template.Spec.HostPID {
 			t.Error("HostPID lost in apiserver round-trip")
 		}
-		c := created.Spec.Template.Spec.Containers[0]
-		if c.SecurityContext == nil || c.SecurityContext.Privileged == nil || !*c.SecurityContext.Privileged {
-			t.Error("privileged flag lost in apiserver round-trip")
+		if m := created.Spec.Template.Spec.Containers[0].VolumeMounts; len(m) != 1 || !m[0].ReadOnly {
+			t.Errorf("read-only host mount lost in apiserver round-trip: %+v", m)
+		}
+	})
+
+	t.Run("ScheduleJob_PrivilegedSpecRefused", func(t *testing.T) {
+		_, err := r.handleScheduleJob(ctx, map[string]any{
+			"spec": map[string]any{
+				"name_prefix": "kube-bench",
+				"image":       "aquasec/kube-bench:v0.10.4",
+				"privileged":  true,
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "privileged") {
+			t.Fatalf("err = %v; want a refusal naming privileged", err)
 		}
 	})
 

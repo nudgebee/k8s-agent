@@ -29,7 +29,9 @@ import (
 //
 //	success: { "job_name": "<name>", "job_uuid": "<uuid>" }
 //	conflict: { "error": "concurrent_job_limit", "limit": 5 }  (status_code 200; orchestrator backs off)
-//	bad spec: handler error → status_code 500
+//	bad spec: handler error → status_code 500 (includes pod settings that
+//	          validatePodSettings refuses: privileged, host network, writable or
+//	          unlisted host paths, init containers that raise privileges)
 func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (any, error) {
 	spec, err := decodeJobSpec(params)
 	if err != nil {
@@ -40,6 +42,9 @@ func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (
 	}
 	if spec.Image == "" {
 		return nil, errors.New("schedule_k8s_job: image is required")
+	}
+	if err := validatePodSettings(spec, r.NodeAccessImages); err != nil {
+		return nil, fmt.Errorf("schedule_k8s_job: %w", err)
 	}
 
 	active, err := r.listManagedJobs(ctx)
@@ -121,9 +126,7 @@ func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (
 		"namespace", r.Namespace,
 		"image", spec.Image,
 		"args", spec.Args,
-		"privileged", spec.Privileged,
 		"host_pid", spec.HostPID,
-		"host_network", spec.HostNetwork,
 		"service_account", created.Spec.Template.Spec.ServiceAccountName,
 	)
 

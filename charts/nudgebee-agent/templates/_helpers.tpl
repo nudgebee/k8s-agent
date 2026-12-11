@@ -254,6 +254,10 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     # runner.readOnly, which has no Secrets access at all.
     - name: SCANNER_AUTO_COPY_PULL_SECRETS
       value: {{ if and .Values.runner.scannerAutoCopyPullSecrets (not .Values.runner.readOnly) }}"true"{{ else }}"false"{{ end }}
+    # Image repositories a scan Job may run with node access (hostPID,
+    # host paths); see runner.scannerNodeAccessImages.
+    - name: SCANNER_NODE_ACCESS_IMAGES
+      value: {{ join "," (.Values.runner.scannerNodeAccessImages | default list) | quote }}
     {{- with .Values.runner.scaling }}
     {{- if hasKey . "snapshotBatching" }}
     - name: DISCOVERY_SNAPSHOT_BATCHING

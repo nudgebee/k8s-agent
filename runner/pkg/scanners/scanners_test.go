@@ -110,9 +110,9 @@ func TestBuildJob_ActiveDeadlineHonorsLongerTimeoutHint(t *testing.T) {
 	}
 }
 
-func TestBuildJob_HonorsServerSecurityContext(t *testing.T) {
-	// kube-bench needs Privileged+HostPID+HostNetwork. The agent honors
-	// these as opaque server-supplied flags — no scanner-name lookup.
+func TestBuildJob_NeverCopiesPrivilegedOrHostNetwork(t *testing.T) {
+	// handleScheduleJob refuses these before BuildJob runs; BuildJob must not
+	// depend on that. HostPID (kube-bench) is copied.
 	r := NewRunner(fake.NewClientset(), "ns", "")
 	job := r.BuildJob(JobSpec{
 		NamePrefix:  "kube-bench",
@@ -127,12 +127,11 @@ func TestBuildJob_HonorsServerSecurityContext(t *testing.T) {
 	if !ps.HostPID {
 		t.Error("HostPID lost in BuildJob")
 	}
-	if !ps.HostNetwork {
-		t.Error("HostNetwork lost in BuildJob")
+	if ps.HostNetwork {
+		t.Error("HostNetwork copied into the pod spec")
 	}
-	c := ps.Containers[0]
-	if c.SecurityContext == nil || c.SecurityContext.Privileged == nil || !*c.SecurityContext.Privileged {
-		t.Error("Privileged lost in BuildJob")
+	if sc := ps.Containers[0].SecurityContext; sc == nil || sc.Privileged != nil {
+		t.Errorf("SecurityContext = %+v; want set (hostPID drops capabilities), privileged unset", sc)
 	}
 }
 

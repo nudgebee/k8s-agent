@@ -6,8 +6,9 @@ import corev1 "k8s.io/api/core/v1"
 //
 // The agent has no knowledge of which scanner this Job runs — adding a new
 // scanner is a pure api-server change. Anything semantic (image, args, RBAC)
-// is server-supplied; the agent enforces hygiene only (namespace, TTL,
-// BackoffLimit, concurrency cap, log size cap — see primitives.go).
+// is server-supplied; the agent enforces hygiene (namespace, TTL,
+// BackoffLimit, concurrency cap, log size cap — see primitives.go) and bounds
+// the pod's access to the node (see podpolicy.go).
 //
 // Field set is intentionally narrow: only what scanners needed at the time of
 // cutover. Fields the agent ignores from the server are documented inline
@@ -24,9 +25,9 @@ type JobSpec struct {
 	// the Kubernetes API (image_scanner). Old agents ignore the field.
 	NoAPIAccess bool `json:"no_api_access,omitempty"`
 
-	Privileged  bool `json:"privileged,omitempty"`   // securityContext.privileged
+	Privileged  bool `json:"privileged,omitempty"`   // refused: schedule_k8s_job fails when set
 	HostPID     bool `json:"host_pid,omitempty"`     // pod.spec.hostPID
-	HostNetwork bool `json:"host_network,omitempty"` // pod.spec.hostNetwork
+	HostNetwork bool `json:"host_network,omitempty"` // refused: schedule_k8s_job fails when set
 
 	// NodeName pins the Job's pod to a specific node (pod.spec.nodeName), bypassing
 	// the scheduler. The image_scanner uses this to land the scan on the node where
@@ -51,8 +52,8 @@ type JobSpec struct {
 	// rootfs without the target image needing trivy installed.
 	InitContainers []corev1.Container `json:"init_containers,omitempty"`
 
-	Volumes      []corev1.Volume      `json:"volumes,omitempty"`       // for kube-bench /etc, /var/lib/etcd hostPath mounts; image_scanner's shared emptyDir
-	VolumeMounts []corev1.VolumeMount `json:"volume_mounts,omitempty"` // matching mounts inside the main container
+	Volumes      []corev1.Volume      `json:"volumes,omitempty"`       // emptyDir, or hostPath from allowedHostPaths (podpolicy.go)
+	VolumeMounts []corev1.VolumeMount `json:"volume_mounts,omitempty"` // matching mounts inside the main container; hostPath ones readOnly
 
 	// ImagePullSecretsFrom names a pod whose effective image-pull secrets the
 	// agent should make available to this Job, so a scan can pull the workload's
