@@ -459,6 +459,12 @@ func (b *Builder) FromKubewatchEvent(rawData []byte) (*FindingEnvelope, error) {
 
 // alertToFinding converts one PrometheusAlert to a Finding envelope.
 func (b *Builder) alertToFinding(a alertManagerAlert) (FindingEnvelope, error) {
+	return b.alertToFindingWithID(a, b.alertFindingID(a))
+}
+
+// alertToFindingWithID converts one PrometheusAlert to a Finding envelope
+// reported under the given finding ID.
+func (b *Builder) alertToFindingWithID(a alertManagerAlert, id string) (FindingEnvelope, error) {
 	subjectName, subjectType := alertSubject(a.Labels)
 	subjectNamespace := pickLabel(a.Labels, "namespace", "exported_namespace")
 	if subjectName == "" {
@@ -504,7 +510,6 @@ func (b *Builder) alertToFinding(a alertManagerAlert) (FindingEnvelope, error) {
 		startsAt = utcDBStr(time.Now().UTC())
 	}
 	serviceKey := subjectNamespace + "/" + subjectName
-	id := b.alertFindingID(a)
 
 	rawJSON, err := json.Marshal(a)
 	if err != nil {
