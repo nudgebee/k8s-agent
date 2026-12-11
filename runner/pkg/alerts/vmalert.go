@@ -61,10 +61,14 @@ func newVMAlertEpisodes() *vmalertEpisodes {
 //     firing resolved or went unsent for vmalertEpisodeIdle; otherwise it starts
 //     a new one, named by a UUIDv5 of (account, fingerprint, startsAt), so a
 //     restarted runner names a still-firing alert's event the same way.
-//   - A new firing never reuses the ID of the event it follows: the backend
-//     never reopens a closed event, so a firing named after one would go
-//     unseen. When vmalert resends the old startsAt (it was down past the idle
-//     limit) the hash would equal the old ID, and a random ID is used instead.
+//   - A firing unsent past the idle limit that comes back with the same
+//     startsAt keeps its ID: vmalert kept the alert in memory (its datasource
+//     was down, say), so it is the same occurrence, and the event it opened is
+//     still open. A new ID there would open a second event and leave the first
+//     open for good, since every later resolve would name the new one.
+//   - A firing after a resolve never reuses the resolved event's ID: the
+//     backend never reopens a closed event, so a firing named after one would
+//     go unseen. When its hash equals the old ID a random ID is used instead.
 //     A random ID is also used when startsAt is missing, as alertFindingID does.
 //   - A resolved alert reuses the ID of the firing it ends, so the resolve names
 //     that event; vmalert repeats the resolve for several minutes, and every
@@ -96,7 +100,7 @@ func (e *vmalertEpisodes) findingID(accountID string, a alertManagerAlert, now t
 	}
 	if !recent || ep.resolved {
 		id := vmalertHashID(accountID, a)
-		if id == "" || (known && id == ep.id) {
+		if id == "" || (known && ep.resolved && id == ep.id) {
 			id = uuid.NewString()
 		}
 		ep = vmalertEpisode{id: id}

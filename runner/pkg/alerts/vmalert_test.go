@@ -89,8 +89,9 @@ func TestVMAlertEpisodes(t *testing.T) {
 	}
 }
 
-// vmalert down past the idle limit resends the old startsAt. The firing after
-// the gap must not carry the old event's ID, which hashes the same.
+// vmalert sends nothing while its datasource is down; past the idle limit it
+// resends the old startsAt, so it is still the same occurrence. The firing
+// after the gap, and the resolve that follows, keep the event's ID.
 func TestVMAlertEpisodes_IdleSameStartsAt(t *testing.T) {
 	b := &Builder{AccountID: "acc"}
 	ep := newVMAlertEpisodes()
@@ -98,12 +99,25 @@ func TestVMAlertEpisodes_IdleSameStartsAt(t *testing.T) {
 	first := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", "2026-12-09T10:02:00Z"), t0)
 	gap := t0.Add(vmalertEpisodeIdle + time.Minute)
 	after := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", gap.Add(2*time.Minute).Format(time.RFC3339)), gap)
-	if after.Finding.ID == first.Finding.ID {
-		t.Fatal("firing after the idle limit reused the old event's id")
+	resolved := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", gap.Add(time.Minute).Format(time.RFC3339)), gap.Add(time.Minute))
+	for name, e := range map[string]FindingEnvelope{"firing after the gap": after, "resolve": resolved} {
+		if e.Finding.ID != first.Finding.ID {
+			t.Errorf("%s: id = %s; want the open event's %s", name, e.Finding.ID, first.Finding.ID)
+		}
 	}
-	resend := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", gap.Add(3*time.Minute).Format(time.RFC3339)), gap.Add(30*time.Second))
-	if resend.Finding.ID != after.Finding.ID {
-		t.Error("re-send after the gap did not keep the new event's id")
+}
+
+// A firing after a resolve whose startsAt hashes to the resolved event's ID
+// (vmalert reuses it) gets a new ID: the backend never reopens a closed event.
+func TestVMAlertEpisodes_SameStartsAtAfterResolve(t *testing.T) {
+	b := &Builder{AccountID: "acc"}
+	ep := newVMAlertEpisodes()
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	first := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", "2026-12-09T10:02:00Z"), t0)
+	buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", "2026-12-09T10:01:00Z"), t0.Add(time.Minute))
+	again := buildOne(t, b, ep, vmAlert("2026-12-09T10:00:00Z", "2026-12-09T10:04:00Z"), t0.Add(2*time.Minute))
+	if again.Finding.ID == first.Finding.ID {
+		t.Error("firing after the resolve reused the resolved event's id")
 	}
 }
 
