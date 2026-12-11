@@ -45,6 +45,9 @@ func (m *Mutator) rulesClient(ns string) dynamic.NamespaceableResourceInterface 
 // rule is the raw PrometheusRule manifest (any). It MUST contain at least
 // metadata.name + metadata.namespace + spec.
 func (m *Mutator) CreateOrReplacePrometheusRule(ctx context.Context, rule any) (any, error) {
+	if m.rulesInConfigMap {
+		return m.createOrReplaceRuleManifestInConfigMap(ctx, rule)
+	}
 	if m.dynamic == nil {
 		return nil, errors.New("mutate: dynamic client not configured")
 	}
@@ -88,6 +91,9 @@ func (m *Mutator) CreateOrReplacePrometheusRule(ctx context.Context, rule any) (
 // DeletePrometheusRule removes one PrometheusRule by namespace+name. Idempotent
 // (NotFound is treated as success).
 func (m *Mutator) DeletePrometheusRule(ctx context.Context, namespace, name string) error {
+	if m.rulesInConfigMap {
+		return m.deleteRuleConfigMap(ctx, namespace, name)
+	}
 	if m.dynamic == nil {
 		return errors.New("mutate: dynamic client not configured")
 	}
@@ -141,6 +147,9 @@ type LegacyAlertRuleParams struct {
 // first group. If the CR doesn't exist yet, it is created with the rule
 // inside a single group named LegacyAlertRuleGroupName.
 func (m *Mutator) CreateOrReplaceAlertRule(ctx context.Context, p LegacyAlertRuleParams) (any, error) {
+	if m.rulesInConfigMap {
+		return m.createOrReplaceAlertRuleInConfigMap(ctx, p)
+	}
 	if m.dynamic == nil {
 		return nil, errors.New("mutate: dynamic client not configured")
 	}
@@ -151,15 +160,7 @@ func (m *Mutator) CreateOrReplaceAlertRule(ctx context.Context, p LegacyAlertRul
 		return nil, errors.New("mutate: alert and expr required")
 	}
 
-	rule := map[string]any{
-		"alert":       p.Alert,
-		"expr":        p.Expr,
-		"annotations": p.Annotations,
-		"labels":      p.Labels,
-	}
-	if p.Duration != "" {
-		rule["for"] = p.Duration
-	}
+	rule := legacyRule(p)
 
 	// Resolve once, outside the retry loop: the selector can't change between
 	// conflict retries, and each lookup is an extra apiserver call.
@@ -193,20 +194,7 @@ func (m *Mutator) CreateOrReplaceAlertRule(ctx context.Context, p LegacyAlertRul
 		}
 
 		groups, _, _ := unstructured.NestedSlice(existing.Object, "spec", "groups")
-		if len(groups) == 0 {
-			groups = []any{map[string]any{
-				"name":  LegacyAlertRuleGroupName,
-				"rules": []any{rule},
-			}}
-		} else if !replaceLegacyRuleInPlace(groups, p.Alert, rule) {
-			first, _ := groups[0].(map[string]any)
-			if first == nil {
-				first = map[string]any{"name": LegacyAlertRuleGroupName}
-			}
-			rules, _ := first["rules"].([]any)
-			first["rules"] = append(rules, rule)
-			groups[0] = first
-		}
+		groups = upsertLegacyRule(groups, p.Alert, rule)
 		if serr := unstructured.SetNestedSlice(existing.Object, groups, "spec", "groups"); serr != nil {
 			return serr
 		}
@@ -233,6 +221,9 @@ func (m *Mutator) CreateOrReplaceAlertRule(ctx context.Context, p LegacyAlertRul
 // PrometheusRule CR. Missing CR or missing rule are no-ops — matches the
 // legacy semantics so a delete-after-uninstall doesn't error.
 func (m *Mutator) DeleteAlertRule(ctx context.Context, alert string) error {
+	if m.rulesInConfigMap {
+		return m.deleteAlertRuleInConfigMap(ctx, alert)
+	}
 	if m.dynamic == nil {
 		return errors.New("mutate: dynamic client not configured")
 	}
@@ -254,25 +245,7 @@ func (m *Mutator) DeleteAlertRule(ctx context.Context, alert string) error {
 			return gerr
 		}
 		groups, _, _ := unstructured.NestedSlice(existing.Object, "spec", "groups")
-		changed := false
-		for gi := range groups {
-			g, _ := groups[gi].(map[string]any)
-			if g == nil {
-				continue
-			}
-			rules, _ := g["rules"].([]any)
-			kept := make([]any, 0, len(rules))
-			for _, raw := range rules {
-				r, _ := raw.(map[string]any)
-				if r != nil && str(r, "alert") == alert {
-					changed = true
-					continue
-				}
-				kept = append(kept, raw)
-			}
-			g["rules"] = kept
-			groups[gi] = g
-		}
+		groups, changed := removeRulesByAlert(groups, alert)
 		if !changed {
 			return nil
 		}
@@ -421,6 +394,9 @@ func findLocatedRules(groups []any, loc AlertRuleLocator) []ruleMatch {
 // When the rule is absent (it was removed by DeleteAlertRuleInCR) the full rule
 // from p is appended to loc.Group, creating the group if needed.
 func (m *Mutator) PatchAlertRuleInCR(ctx context.Context, loc AlertRuleLocator, p LegacyAlertRuleParams) (any, error) {
+	if m.rulesInConfigMap {
+		return m.patchAlertRuleInConfigMap(ctx, loc, p)
+	}
 	ri, err := m.locatedRuleClient(loc)
 	if err != nil {
 		return nil, err
@@ -435,33 +411,9 @@ func (m *Mutator) PatchAlertRuleInCR(ctx context.Context, loc AlertRuleLocator, 
 			return gerr
 		}
 		groups, _, _ := unstructured.NestedSlice(existing.Object, "spec", "groups")
-		matches := findLocatedRules(groups, loc)
-		switch len(matches) {
-		case 0:
-			if loc.Group == "" {
-				return fmt.Errorf("%w: %s; a rule group is required to add it back", ErrAlertRuleNotFound, loc.Alert)
-			}
-			rule := map[string]any{"alert": loc.Alert, "expr": p.Expr}
-			if p.Duration != "" {
-				rule["for"] = p.Duration
-			}
-			if len(p.Annotations) > 0 {
-				rule["annotations"] = p.Annotations
-			}
-			if len(p.Labels) > 0 {
-				rule["labels"] = p.Labels
-			}
-			groups = appendRuleToGroup(groups, loc.Group, rule)
-		case 1:
-			g := groups[matches[0].group].(map[string]any)
-			rules := g["rules"].([]any)
-			r := rules[matches[0].rule].(map[string]any)
-			r["expr"] = p.Expr
-			if p.Duration != "" {
-				r["for"] = p.Duration
-			}
-		default:
-			return fmt.Errorf("%w: %s", ErrAlertRuleAmbiguous, loc.Alert)
+		groups, perr := patchLocatedRule(groups, loc, p)
+		if perr != nil {
+			return perr
 		}
 		if serr := unstructured.SetNestedSlice(existing.Object, groups, "spec", "groups"); serr != nil {
 			return serr
@@ -482,6 +434,9 @@ func (m *Mutator) PatchAlertRuleInCR(ctx context.Context, loc AlertRuleLocator, 
 // DeleteAlertRuleInCR removes one rule from the named PrometheusRule. It never
 // deletes the PrometheusRule itself, even when the rule was its last one.
 func (m *Mutator) DeleteAlertRuleInCR(ctx context.Context, loc AlertRuleLocator) error {
+	if m.rulesInConfigMap {
+		return m.deleteAlertRuleInConfigMapLocated(ctx, loc)
+	}
 	ri, err := m.locatedRuleClient(loc)
 	if err != nil {
 		return err
@@ -492,18 +447,10 @@ func (m *Mutator) DeleteAlertRuleInCR(ctx context.Context, loc AlertRuleLocator)
 			return gerr
 		}
 		groups, _, _ := unstructured.NestedSlice(existing.Object, "spec", "groups")
-		matches := findLocatedRules(groups, loc)
-		switch len(matches) {
-		case 0:
-			return fmt.Errorf("%w: %s", ErrAlertRuleNotFound, loc.Alert)
-		case 1:
-		default:
-			return fmt.Errorf("%w: %s", ErrAlertRuleAmbiguous, loc.Alert)
+		groups, rerr := removeLocatedRule(groups, loc)
+		if rerr != nil {
+			return rerr
 		}
-		g := groups[matches[0].group].(map[string]any)
-		rules := g["rules"].([]any)
-		g["rules"] = append(rules[:matches[0].rule:matches[0].rule], rules[matches[0].rule+1:]...)
-		groups[matches[0].group] = g
 		if serr := unstructured.SetNestedSlice(existing.Object, groups, "spec", "groups"); serr != nil {
 			return serr
 		}
@@ -526,4 +473,117 @@ func appendRuleToGroup(groups []any, name string, rule map[string]any) []any {
 		return groups
 	}
 	return append(groups, map[string]any{"name": name, "rules": []any{rule}})
+}
+
+// legacyRule builds the rule a legacy `create_or_replace_alert_rule` payload
+// describes.
+func legacyRule(p LegacyAlertRuleParams) map[string]any {
+	rule := map[string]any{
+		"alert":       p.Alert,
+		"expr":        p.Expr,
+		"annotations": p.Annotations,
+		"labels":      p.Labels,
+	}
+	if p.Duration != "" {
+		rule["for"] = p.Duration
+	}
+	return rule
+}
+
+// upsertLegacyRule replaces the rule named alert wherever it is, or appends rule
+// to the first group, creating LegacyAlertRuleGroupName when there is none.
+func upsertLegacyRule(groups []any, alert string, rule map[string]any) []any {
+	if len(groups) == 0 {
+		return []any{map[string]any{
+			"name":  LegacyAlertRuleGroupName,
+			"rules": []any{rule},
+		}}
+	}
+	if replaceLegacyRuleInPlace(groups, alert, rule) {
+		return groups
+	}
+	first, _ := groups[0].(map[string]any)
+	if first == nil {
+		first = map[string]any{"name": LegacyAlertRuleGroupName}
+	}
+	rules, _ := first["rules"].([]any)
+	first["rules"] = append(rules, rule)
+	groups[0] = first
+	return groups
+}
+
+// removeRulesByAlert drops every rule named alert, in any group, and reports
+// whether one was dropped.
+func removeRulesByAlert(groups []any, alert string) ([]any, bool) {
+	changed := false
+	for gi := range groups {
+		g, _ := groups[gi].(map[string]any)
+		if g == nil {
+			continue
+		}
+		rules, _ := g["rules"].([]any)
+		kept := make([]any, 0, len(rules))
+		for _, raw := range rules {
+			r, _ := raw.(map[string]any)
+			if r != nil && str(r, "alert") == alert {
+				changed = true
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		g["rules"] = kept
+		groups[gi] = g
+	}
+	return groups, changed
+}
+
+// patchLocatedRule changes the expression and `for` of the one rule loc names,
+// or adds the full rule from p to loc.Group when the rule is absent.
+func patchLocatedRule(groups []any, loc AlertRuleLocator, p LegacyAlertRuleParams) ([]any, error) {
+	matches := findLocatedRules(groups, loc)
+	switch len(matches) {
+	case 0:
+		if loc.Group == "" {
+			return nil, fmt.Errorf("%w: %s; a rule group is required to add it back", ErrAlertRuleNotFound, loc.Alert)
+		}
+		rule := map[string]any{"alert": loc.Alert, "expr": p.Expr}
+		if p.Duration != "" {
+			rule["for"] = p.Duration
+		}
+		if len(p.Annotations) > 0 {
+			rule["annotations"] = p.Annotations
+		}
+		if len(p.Labels) > 0 {
+			rule["labels"] = p.Labels
+		}
+		return appendRuleToGroup(groups, loc.Group, rule), nil
+	case 1:
+		g := groups[matches[0].group].(map[string]any)
+		rules := g["rules"].([]any)
+		r := rules[matches[0].rule].(map[string]any)
+		r["expr"] = p.Expr
+		if p.Duration != "" {
+			r["for"] = p.Duration
+		}
+		return groups, nil
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrAlertRuleAmbiguous, loc.Alert)
+	}
+}
+
+// removeLocatedRule drops the one rule loc names.
+func removeLocatedRule(groups []any, loc AlertRuleLocator) ([]any, error) {
+	matches := findLocatedRules(groups, loc)
+	switch len(matches) {
+	case 0:
+		return nil, fmt.Errorf("%w: %s", ErrAlertRuleNotFound, loc.Alert)
+	case 1:
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrAlertRuleAmbiguous, loc.Alert)
+	}
+	g := groups[matches[0].group].(map[string]any)
+	rules := g["rules"].([]any)
+	g["rules"] = append(rules[:matches[0].rule:matches[0].rule], rules[matches[0].rule+1:]...)
+	groups[matches[0].group] = g
+	return groups, nil
 }

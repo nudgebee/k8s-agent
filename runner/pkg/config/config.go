@@ -303,6 +303,12 @@ type Config struct {
 	MutateEnabled   bool
 	AlertManagerURL string
 
+	// VMAlertEnabled: the chart runs vmalert to evaluate alert rules against
+	// ClickHouse (no Prometheus). The alert-rule actions then write vmalert
+	// rule ConfigMaps instead of PrometheusRules, and the alert-rules push
+	// reports those ConfigMaps.
+	VMAlertEnabled bool
+
 	// RelaySigningPublicKey is the relay-server's global Ed25519 PUBLIC key(s)
 	// (comma/whitespace-separated for rotation). When set, the agent verifies
 	// relay-signed requests and authorizes any action carrying a valid relay
@@ -487,6 +493,7 @@ func FromEnv() (*Config, error) {
 		ScannerAutoCopyPullSecrets: envBool("SCANNER_AUTO_COPY_PULL_SECRETS", true),
 		MutateEnabled:              envBool("MUTATE_ENABLED", false),
 		AlertManagerURL:            os.Getenv("ALERTMANAGER_URL"),
+		VMAlertEnabled:             envBool("VMALERT_ENABLED", false),
 		GCPEnabled:                 envBool("GCP_ENABLED", false),
 		GCPProjectID:               os.Getenv("GCP_PROJECT_ID"),
 		ClickHouseEnabled:          envBool("CLICKHOUSE_ENABLED", true),

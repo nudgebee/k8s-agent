@@ -811,7 +811,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			// Rules in the agent's own namespace are housekeeping (runner);
 			// the Prometheus selector lookup is a read.
 			mut.SetIdentityDynamics(dynamicKube, rd.Dynamic)
+			mut.SetOwnClient(typedKube)
 		}
+		// With vmalert the rule actions write rule ConfigMaps, not
+		// PrometheusRules.
+		mut.SetAlertRulesInConfigMap(cfg.VMAlertEnabled)
 		// SPDY exec capability for the rightsize_pvc downsize migration's
 		// data-mover pod. Without a REST config the downsize path errors at
 		// request time; expansion / replica / volume_delete still work.
@@ -845,6 +849,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		writeLightActions["delete_alert_rule"] = nil
 		logger.Info("mutate enabled",
 			"alertmanager_url", cfg.AlertManagerURL,
+			"alert_rules_in_configmap", cfg.VMAlertEnabled,
 			"loki_rules_url", cfg.LokiRulesURL,
 			"install_namespace", installNs,
 			"actions", len(mh))
@@ -1580,6 +1585,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			SkipPromRules: func() bool {
 				return promBackend(promClient, chPromQL) == promBackendClickHouse
 			},
+		}
+		// Without an install namespace the list would span every namespace;
+		// the rule actions refuse to write in that case, so report nothing.
+		if ns := installNamespace(cfg); cfg.VMAlertEnabled && typedKube != nil && ns != "" {
+			ar.RuleConfigMaps = typedKube
+			ar.RuleConfigMapNamespace = ns
 		}
 		g.Go(func() error {
 			logger.Info("starting alert_rules collector", "interval", cfg.AlertRulesInterval)

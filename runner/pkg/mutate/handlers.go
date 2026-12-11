@@ -26,9 +26,13 @@ func Handlers(m *Mutator) map[string]dispatch.Handler {
 		hs["add_silence"] = wrap(m, handleAddSilence)
 		hs["delete_silence"] = wrap(m, handleDeleteSilence)
 	}
-	if m.dynamic != nil {
+	// The alert-rule actions write PrometheusRules through the dynamic client,
+	// or, with vmalert, rule ConfigMaps through the typed one.
+	if m.dynamic != nil || m.rulesInConfigMap {
 		hs["create_or_replace_alert_rule"] = wrap(m, handleCreateOrReplacePromRule)
 		hs["delete_alert_rule"] = wrapErr(m, handleDeletePromRule)
+	}
+	if m.dynamic != nil {
 		hs["create_workload"] = wrap(m, handleCreateWorkload)
 		hs["replace_workload"] = wrap(m, handleReplaceWorkload)
 		hs["delete_workload"] = wrap(m, handleDeleteWorkload)
