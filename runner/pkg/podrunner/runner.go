@@ -39,7 +39,8 @@
 //	}
 //
 // where response_dict carries the input params + `type` + `response` (stdout
-// of the pod). The single JsonBlock-in-Finding shape is what callers parse.
+// of the pod) + `exit_code` (the script's exit status, when the pod reports
+// one). The single JsonBlock-in-Finding shape is what callers parse.
 package podrunner
 
 import (
@@ -132,6 +133,9 @@ func IsWriteRequest(params map[string]any) bool {
 	v, err := ClusterAccess(params)
 	return err != nil || v == ClusterAccessWrite
 }
+
+// scriptContainerName is the script pod's only container.
+const scriptContainerName = "runner-container"
 
 // Common waiting-state reasons that won't resolve on their own.
 var failFastReasons = map[string]struct{}{
@@ -234,13 +238,13 @@ func (r *Runner) run(ctx context.Context, params map[string]any, image, command,
 	}
 	defer r.deletePod(namespace, podName)
 
-	logs, waitErr := r.waitAndReadLogs(ctx, namespace, podName, time.Duration(waitMinutes)*time.Minute)
+	logs, exitCode, waitErr := r.waitAndReadLogs(ctx, namespace, podName, time.Duration(waitMinutes)*time.Minute)
 	if waitErr != nil {
 		return r.failure(params, namespace, podName, image, command, secret,
 			waitErr.Error())
 	}
 
-	return r.success(params, namespace, podName, image, command, secret, logs)
+	return r.success(params, namespace, podName, image, command, secret, logs, exitCode)
 }
 
 func (r *Runner) createConfigMap(ctx context.Context, ns, name, b64Script string) error {
@@ -285,7 +289,7 @@ func (r *Runner) createPod(ctx context.Context, ns, name, image, cmName, secret,
 			RestartPolicy:                corev1.RestartPolicyNever,
 			Containers: []corev1.Container{
 				{
-					Name:            "runner-container",
+					Name:            scriptContainerName,
 					Image:           image,
 					ImagePullPolicy: corev1.PullIfNotPresent,
 					Command: []string{"sh", "-c",
@@ -322,8 +326,9 @@ func (r *Runner) deletePod(ns, name string) {
 }
 
 // waitAndReadLogs polls pod status until the pod completes or the timeout
-// expires. Returns the pod log content as a string.
-func (r *Runner) waitAndReadLogs(ctx context.Context, ns, name string, timeout time.Duration) (string, error) {
+// expires. Returns the pod log content and the script container's exit code
+// (nil when the pod status does not carry one).
+func (r *Runner) waitAndReadLogs(ctx context.Context, ns, name string, timeout time.Duration) (string, *int32, error) {
 	if timeout <= 0 {
 		timeout = time.Minute
 	}
@@ -335,33 +340,45 @@ func (r *Runner) waitAndReadLogs(ctx context.Context, ns, name string, timeout t
 
 	for {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", nil, ctx.Err()
 		}
 		pod, err := r.Client.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				return "", fmt.Errorf("pod %s/%s disappeared during wait", ns, name)
+				return "", nil, fmt.Errorf("pod %s/%s disappeared during wait", ns, name)
 			}
 			// Transient — retry on next tick.
 			slog.Warn("podrunner: pod get failed, retrying", "namespace", ns, "name", name, "err", err)
 		} else {
 			if reason := detectUnrecoverable(pod); reason != "" {
-				return "", errors.New(reason)
+				return "", nil, errors.New(reason)
 			}
 			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-				return r.readPodLogs(ctx, ns, name)
+				logs, err := r.readPodLogs(ctx, ns, name)
+				return logs, scriptExitCode(pod), err
 			}
 		}
 
 		if r.Now().After(deadline) {
-			return "", fmt.Errorf("pod %s/%s did not complete within %s", ns, name, timeout)
+			return "", nil, fmt.Errorf("pod %s/%s did not complete within %s", ns, name, timeout)
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", nil, ctx.Err()
 		case <-time.After(poll):
 		}
 	}
+}
+
+// scriptExitCode is the exit code of the finished script container, or nil
+// when its status has none.
+func scriptExitCode(pod *corev1.Pod) *int32 {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == scriptContainerName && cs.State.Terminated != nil {
+			return ptr.To(cs.State.Terminated.ExitCode)
+		}
+	}
+	return nil
 }
 
 func (r *Runner) readPodLogs(ctx context.Context, ns, name string) (string, error) {
@@ -401,18 +418,18 @@ func detectUnrecoverable(pod *corev1.Pod) string {
 	return ""
 }
 
-func (r *Runner) success(params map[string]any, ns, pod, image, command, secret, logs string) map[string]any {
-	return r.respond(params, ns, pod, image, command, secret, logs, "")
+func (r *Runner) success(params map[string]any, ns, pod, image, command, secret, logs string, exitCode *int32) map[string]any {
+	return r.respond(params, ns, pod, image, command, secret, logs, "", exitCode)
 }
 
 func (r *Runner) failure(params map[string]any, ns, pod, image, command, secret, errMsg string) map[string]any {
-	return r.respond(params, ns, pod, image, command, secret, "", errMsg)
+	return r.respond(params, ns, pod, image, command, secret, "", errMsg, nil)
 }
 
 // respond builds the Finding-shaped response wrapping a single JsonBlock
 // whose data is the JSON-encoded responseDict. api-server's
 // relay.CommandExecutor parses out response_dict["response"] as the stdout.
-func (r *Runner) respond(params map[string]any, ns, pod, image, command, secret, logs, errMsg string) map[string]any {
+func (r *Runner) respond(params map[string]any, ns, pod, image, command, secret, logs, errMsg string, exitCode *int32) map[string]any {
 	responseDict := map[string]any{
 		"type":      "pod_script_run_enricher",
 		"namespace": ns,
@@ -431,6 +448,11 @@ func (r *Runner) respond(params map[string]any, ns, pod, image, command, secret,
 	}
 	if v, ok := params["wait_threshold"]; ok {
 		responseDict["wait_threshold"] = v
+	}
+	// The script's exit status, so a caller can tell a script that failed
+	// from one that succeeded: both finish the pod and both have logs.
+	if exitCode != nil {
+		responseDict["exit_code"] = int(*exitCode)
 	}
 	if errMsg != "" {
 		// Surface error text in the `response` field on failure — callers
