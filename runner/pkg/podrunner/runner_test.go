@@ -354,3 +354,57 @@ func TestHandlers_RegistersOnlyExpectedAction(t *testing.T) {
 // Static check: errors package isn't unused (used for one branch in runner.go
 // — keep it referenced so a future test refactor doesn't churn imports).
 var _ = errors.New
+
+// newFinishingRunner builds a Runner whose pods finish in phase with the
+// script container's terminated state set to state (nil: no state).
+func newFinishingRunner(phase corev1.PodPhase, state *corev1.ContainerStateTerminated) *Runner {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		create, _ := a.(k8stesting.CreateAction)
+		pod, _ := create.GetObject().(*corev1.Pod)
+		pod.Status.Phase = phase
+		if state != nil {
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+				{Name: scriptContainerName, State: corev1.ContainerState{Terminated: state}},
+			}
+		}
+		return false, nil, nil
+	})
+	r := New(cs, "nb-agent", "runner-sa", "acct")
+	r.PollInterval = 5 * time.Millisecond
+	return r
+}
+
+// The reply carries the script's exit status, so a failed script is not read
+// as a success: both finish the pod and both have logs.
+func TestHandle_ReportsScriptExitCode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		phase corev1.PodPhase
+		state *corev1.ContainerStateTerminated
+		want  any
+	}{
+		"succeeded":           {corev1.PodSucceeded, &corev1.ContainerStateTerminated{ExitCode: 0}, float64(0)},
+		"failed":              {corev1.PodFailed, &corev1.ContainerStateTerminated{ExitCode: 2}, float64(2)},
+		"no container status": {corev1.PodSucceeded, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := newFinishingRunner(tc.phase, tc.state).Handle(context.Background(), map[string]any{
+				"image": "busybox", "command": "exit 2",
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			dict := extractResponseDict(t, out)
+			got, present := dict["exit_code"]
+			if tc.want == nil {
+				if present {
+					t.Errorf("exit_code = %v, want absent", got)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Errorf("exit_code = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
