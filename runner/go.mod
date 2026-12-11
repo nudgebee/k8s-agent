@@ -4,7 +4,7 @@ go 1.26.3
 
 require (
 	github.com/VictoriaMetrics/metricsql v0.87.6
-	github.com/aws/aws-sdk-go-v2 v1.48.2
+	github.com/aws/aws-sdk-go-v2 v1.49.0
 	github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
