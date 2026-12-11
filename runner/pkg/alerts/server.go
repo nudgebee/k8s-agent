@@ -187,7 +187,12 @@ func (f *Forwarder) handleAlert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+	f.ForwardAlertManager(body)
+}
 
+// ForwardAlertManager forwards an Alertmanager webhook body ({"alerts": [...]})
+// as /api/alerts does, for alerts the runner raises itself.
+func (f *Forwarder) ForwardAlertManager(body []byte) {
 	f.spawnForward("alertmanager", func() {
 		envelopes, dropped, err := f.builder.FromAlertManager(body)
 		if err != nil {

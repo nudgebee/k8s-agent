@@ -300,6 +300,9 @@ type Config struct {
 	// rule ConfigMaps instead of PrometheusRules, and the alert-rules push
 	// reports those ConfigMaps.
 	VMAlertEnabled bool
+	// VMAlertURL is the bundled vmalert's base URL. When set, the runner
+	// watches it and raises an event when rules are not being evaluated.
+	VMAlertURL string
 
 	// RelaySigningPublicKey is the relay-server's global Ed25519 PUBLIC key(s)
 	// (comma/whitespace-separated for rotation). When set, the agent verifies
@@ -486,6 +489,7 @@ func FromEnv() (*Config, error) {
 		MutateEnabled:              envBool("MUTATE_ENABLED", false),
 		AlertManagerURL:            os.Getenv("ALERTMANAGER_URL"),
 		VMAlertEnabled:             envBool("VMALERT_ENABLED", false),
+		VMAlertURL:                 os.Getenv("VMALERT_URL"),
 		GCPEnabled:                 envBool("GCP_ENABLED", false),
 		GCPProjectID:               os.Getenv("GCP_PROJECT_ID"),
 		ClickHouseEnabled:          envBool("CLICKHOUSE_ENABLED", true),
