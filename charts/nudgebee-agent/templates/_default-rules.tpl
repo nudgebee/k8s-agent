@@ -67,45 +67,6 @@ emitted unless the install explicitly declares support. See values.yaml.
           HPA {{`{{ $labels.namespace }}`}}/{{`{{ $labels.horizontalpodautoscaler }}`}}
           has been running at max replicas for longer than 15 minutes.
         summary: HPA is running at max replicas
-    # Aggregated per workload, NOT per raw series. container_log_messages_total
-    # carries container_id, pattern_hash and sample, so an unaggregated rule
-    # mints a separate alert for every replica AND every distinct log pattern.
-    # app_id is the node-agent's workload identity (/k8s/<ns>/<workload>), so
-    # summing by it collapses replicas and patterns into one alert per workload.
-    #
-    # Fires when the 5m error/critical count is >3x the workload's own 6h
-    # average per 5m window (6h total / 72 windows), with a floor of 10 errors
-    # in the 5m window so low-traffic containers can't blow the ratio up.
-    #
-    # The baseline is offset 5m so an ongoing spike can't inflate its own
-    # baseline and silence a sustained incident. The baseline > 0 guard costs
-    # a blind spot on brand-new workloads (no history yet) but is what stops
-    # every cold-start error burst from firing on a +Inf ratio.
-    - alert: HighErrorCriticalLogs
-      expr: |
-        (
-          sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[5m]))
-          /
-          (
-            sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[6h] offset 5m)) / 72
-          )
-          > 3
-        )
-        and
-        sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[5m])) > 10
-        and
-        sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[6h] offset 5m)) > 0
-      for: 10m
-{{- with $keepFiringFor }}
-      keep_firing_for: {{ . }}
-{{- end }}
-      annotations:
-        summary: "Error log spike for {{`{{ $labels.app_id }}`}}"
-        description: >-
-          Error/critical log rate is {{`{{ printf "%.1f" $value }}`}}x higher
-          than the 6h average. App: {{`{{ $labels.app_id }}`}}
-      labels:
-        severity: warning
     # Aggregated per destination workload, NOT per (container_id, method,
     # path) — request path is unbounded cardinality, so the per-path form
     # produced a separate alert per endpoint per replica.
@@ -190,15 +151,70 @@ emitted unless the install explicitly declares support. See values.yaml.
     # past any legitimate graceful termination. max_over_time smooths across
     # kube-state-metrics scrape gaps so the alert stays firing instead of
     # flapping on each missed scrape.
+    #
+    # Pods on an unreachable node are left out: they stay Terminating until
+    # the node returns or is removed, and the node is the problem. Kubernetes
+    # marks them with a DisruptionTarget condition, reason
+    # DeletionByTaintManager (kube_pod_status_disruption_reason); NodeLost
+    # (kube_pod_status_reason) is what it set before.
     - alert: KubePodStuckTerminating
       expr: |
         (time() - max_over_time(kube_pod_deletion_timestamp[20m])) > 1800
         unless on (namespace, pod)
-        max_over_time(kube_pod_status_reason{reason="NodeLost"}[20m]) == 1
+        (
+          max_over_time(kube_pod_status_reason{reason="NodeLost"}[20m]) == 1
+          or
+          max_over_time(kube_pod_status_disruption_reason{reason="DeletionByTaintManager"}[20m]) == 1
+        )
       for: 15m
       labels:
         severity: warning
       annotations:
         summary: Pod stuck in terminating state
         description: "Pod {{`{{ $labels.namespace }}`}}/{{`{{ $labels.pod }}`}} blocked in Terminating state for over 30 minutes."
+# Its own group, evaluated every 2m rather than at the default interval: each
+# evaluation reads 6h of log counts, which is the heaviest query here, and the
+# rule waits 10m before firing anyway.
+- name: kubernetes-apps-logs
+  interval: 2m
+  rules:
+    # Aggregated per workload, NOT per raw series. container_log_messages_total
+    # carries container_id, pattern_hash and sample, so an unaggregated rule
+    # mints a separate alert for every replica AND every distinct log pattern.
+    # app_id is the node-agent's workload identity (/k8s/<ns>/<workload>), so
+    # summing by it collapses replicas and patterns into one alert per workload.
+    #
+    # Fires when the 5m error/critical count is >3x the workload's own 6h
+    # average per 5m window (6h total / 72 windows), with a floor of 10 errors
+    # in the 5m window so low-traffic containers can't blow the ratio up.
+    #
+    # The baseline is offset 5m so an ongoing spike can't inflate its own
+    # baseline and silence a sustained incident. The baseline > 0 guard costs
+    # a blind spot on brand-new workloads (no history yet) but is what stops
+    # every cold-start error burst from firing on a +Inf ratio.
+    - alert: HighErrorCriticalLogs
+      expr: |
+        (
+          sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[5m]))
+          /
+          (
+            sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[6h] offset 5m)) / 72
+          )
+          > 3
+        )
+        and
+        sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[5m])) > 10
+        and
+        sum by (app_id) (increase(container_log_messages_total{ {{ $logSel }} }[6h] offset 5m)) > 0
+      for: 10m
+{{- with $keepFiringFor }}
+      keep_firing_for: {{ . }}
+{{- end }}
+      annotations:
+        summary: "Error log spike for {{`{{ $labels.app_id }}`}}"
+        description: >-
+          Error/critical log rate is {{`{{ printf "%.1f" $value }}`}}x higher
+          than the 6h average. App: {{`{{ $labels.app_id }}`}}
+      labels:
+        severity: warning
 {{- end }}
