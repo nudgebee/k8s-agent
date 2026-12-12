@@ -179,6 +179,10 @@ func TestScoped_RefusedCommands(t *testing.T) {
 		"get pods --as=system:admin", "get pods --token=x", "get pods --kubeconfig=/tmp/x",
 		"get pods --context=x", "get pods --server=https://198.51.100.1", "get pods -s https://198.51.100.1",
 		"get pods --user=x", "get pods -v=9", "get pods --v=9",
+		// kubectl reads `_` as `-` in a flag name.
+		"patch deploy x --patch_file=/tmp/p.json", "patch deploy x --patch_file /tmp/p.json",
+		"get pods --insecure_skip_tls_verify", "get pods --client_certificate=/tmp/c.crt",
+		"get pods --as_group=system:masters", "set env deploy/x --from_env_file=x",
 		// Secrets and local credential files (checkSecretAccess).
 		"get secrets -n ns-a", "get secret/x -n ns-a", "get pods -o go-template-file=/tmp/x",
 		"get pods -o jsonpath-file=/var/run/secrets/kubernetes.io/serviceaccount/token",

@@ -137,7 +137,7 @@ func firstVerbAndSubcommand(args []string) (verb, subcommand string, err error) 
 		if strings.Contains(a, "=") {
 			continue
 		}
-		takesValue, known := globalFlags[a]
+		takesValue, known := globalFlags[normalizeFlag(a)]
 		if !known {
 			// Fail closed. We cannot tell whether an unknown flag swallows the next token, and
 			// guessing either way picks the wrong verb for half the inputs — one of which is a

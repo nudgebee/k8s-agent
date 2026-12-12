@@ -76,10 +76,85 @@ func shortValueFlag(a string) byte {
 	return 0
 }
 
+// containerCommandVerbs are the verbs whose arguments after a flag-ending `--`
+// are a command for a container (`exec pod -- sh -c ...`, `run x --image=i --
+// cmd`, `create job x --image=i -- cmd`), not arguments kubectl parses.
+var containerCommandVerbs = map[string]bool{"exec": true, "run": true, "create": true}
+
+// boolLongFlags are long flags of the containerCommandVerbs that never take
+// the following token as their value; globalFlags marks the global ones.
+// Listing a flag here that does take a value would let `--` after it end the
+// checks while kubectl reads `--` as that value, so only add verified
+// booleans. A missing one only refuses a command, never admits one.
+var boolLongFlags = map[string]bool{
+	"--stdin": true, "--tty": true, "--quiet": true, "--help": true,
+	"--rm": true, "--attach": true, "--command": true, "--privileged": true, "--leave-stdin-open": true,
+}
+
+// normalizeFlag spells a long flag's name the way kubectl reads it. kubectl
+// installs cliflag.WordSepNormalizeFunc on every command, which turns `_`
+// into `-` in a flag name, so `--as_group` and `--insecure_skip_tls_verify`
+// are `--as-group` and `--insecure-skip-tls-verify`. A value after `=` is
+// left alone, as are tokens that are not long flags.
+func normalizeFlag(a string) string {
+	if !strings.HasPrefix(a, "--") || !strings.Contains(a, "_") {
+		return a
+	}
+	name, value, hasValue := strings.Cut(a, "=")
+	name = strings.ReplaceAll(name, "_", "-")
+	if hasValue {
+		return name + "=" + value
+	}
+	return name
+}
+
+// awaitsValue reports whether flag token a may take the token after it as its
+// value, as pflag would. pflag gives a value-taking flag the next token
+// whatever it is, `--` included: in `get pods -l -- --server=x`, `--` is the
+// label selector and `--server=x` a flag. Unknown flags count as taking a
+// value, so a mistake here refuses a command rather than admits one.
+func awaitsValue(a string) bool {
+	if len(a) < 2 || a[0] != '-' || strings.Contains(a, "=") {
+		return false
+	}
+	if a[1] == '-' {
+		n := normalizeFlag(a)
+		if takesValue, known := globalFlags[n]; known {
+			return takesValue
+		}
+		return !boolLongFlags[n]
+	}
+	// A shorthand cluster: bool letters up to the first value-taking one,
+	// whose value is the rest of the token or, when it is last, the next one.
+	for i := 1; i < len(a); i++ {
+		if !boolShorthands[a[i]] {
+			return i == len(a)-1
+		}
+	}
+	return false
+}
+
+// kubectlFlagsEnd returns the index of the `--` after which kubectl parses no
+// more flags of a containerCommandVerbs command, or len(args). Only a `--` in
+// flag position counts: one that a preceding flag takes as its value is not a
+// terminator, and kubectl keeps reading flags after it. For every other verb
+// nothing after `--` is a command for anything, so all of it is checked.
+func kubectlFlagsEnd(verb string, args []string) int {
+	if containerCommandVerbs[verb] {
+		for i, a := range args {
+			if a == "--" && (i == 0 || !awaitsValue(args[i-1])) {
+				return i
+			}
+		}
+	}
+	return len(args)
+}
+
 // checkSplitModeArgs refuses what a per-command kubeconfig cannot allow:
-// identity/endpoint flags (before `--`; later tokens belong to the command
-// kubectl runs and are not parsed as kubectl flags), verbosity flags (high
-// levels print request headers), and the `config` and `debug` verbs.
+// identity/endpoint flags (up to kubectlFlagsEnd; later tokens belong to the
+// command a container runs), verbosity flags (high levels print request
+// headers), and the `config` and `debug` verbs. Flag names are read as kubectl
+// reads them (normalizeFlag).
 func checkSplitModeArgs(verb string, args []string) error {
 	switch verb {
 	case "config":
@@ -87,10 +162,8 @@ func checkSplitModeArgs(verb string, args []string) error {
 	case "debug":
 		return errors.New("kubectl: debug needs ephemeral containers, which no agent identity is granted")
 	}
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
+	for _, a := range args[:kubectlFlagsEnd(verb, args)] {
+		a = normalizeFlag(a)
 		for _, f := range identityFlags {
 			if a == f || strings.HasPrefix(a, f+"=") {
 				return fmt.Errorf("kubectl: flag %s is not allowed; the agent chooses the credential and server for each command", f)

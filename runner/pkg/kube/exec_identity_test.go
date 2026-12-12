@@ -120,6 +120,24 @@ func TestSplit_RefusedArgs(t *testing.T) {
 		"kubectl get pods -Av6",
 		"kubectl get pods -wAs http://203.0.113.5",
 		"kubectl get pods -v=9",
+		// kubectl reads `_` as `-` in a flag name.
+		"kubectl get pods --as_group=system:masters --as=x",
+		"kubectl get pods --insecure_skip_tls_verify",
+		"kubectl get pods --client_certificate=/tmp/c.crt",
+		"kubectl get pods --tls_server_name x",
+		"kubectl --tls_server_name x get pods",
+		// A `--` that a flag takes as its value does not end kubectl's flags:
+		// -l reads `--` as its selector and parses --server as a flag.
+		"kubectl get pods -l -- --server=https://203.0.113.5 --insecure-skip-tls-verify",
+		"kubectl delete pod x -l -- --server=https://203.0.113.5",
+		"kubectl get pods -l -- --token=abc",
+		"kubectl exec pod-a -c -- --server=https://203.0.113.5 -- sh",
+		"kubectl exec pod-a --pod-running-timeout -- --token=abc -- sh",
+		"kubectl exec pod-a -ic -- --as=system:admin -- sh",
+		"kubectl run x --image=busybox --restart -- --server=https://203.0.113.5 -- sh",
+		// Outside exec/run/create nothing after `--` is a container command,
+		// so it is checked too.
+		"kubectl get -- pods --server=https://203.0.113.5",
 	} {
 		k, _ := splitExecutor(t, true, true)
 		if _, err := k.Run(context.Background(), cmd); err == nil {
@@ -128,15 +146,57 @@ func TestSplit_RefusedArgs(t *testing.T) {
 	}
 }
 
-// Flags after `--` belong to the command kubectl runs, not to kubectl.
+// Flags after a flag-ending `--` of exec, run and create belong to the
+// command the container runs, not to kubectl.
 func TestSplit_ArgsAfterDoubleDashAllowed(t *testing.T) {
-	k, _ := splitExecutor(t, true, true)
-	res, err := k.Run(context.Background(), `kubectl exec pod-a -n a -- sh -c "curl --token x"`)
-	if err != nil {
-		t.Fatalf("Run: %v", err)
+	for _, cmd := range []string{
+		`kubectl exec pod-a -n a -- sh -c "curl --token x"`,
+		`kubectl exec pod-a -c app -- curl -s https://203.0.113.5`,
+		`kubectl exec -it pod-a -- curl -v --server=x`,
+		`kubectl exec pod-a --stdin --tty -- sh -c "kubectl --as=x get pods"`,
+		`kubectl exec pod-a -c=app -- curl -s https://203.0.113.5`,
+		`kubectl -n -- exec pod-a -- curl -s https://203.0.113.5`,
+		`kubectl run x --image=busybox --rm --command -- curl -s https://203.0.113.5`,
+		`kubectl create job x --image=busybox -- curl -s https://203.0.113.5`,
+	} {
+		k, _ := splitExecutor(t, true, true)
+		res, err := k.Run(context.Background(), cmd)
+		if err != nil {
+			t.Errorf("%q: refused: %v", cmd, err)
+			continue
+		}
+		if !strings.Contains(stdoutOf(t, res), "TOKEN=\"writer-token\"") {
+			t.Errorf("%q should run as writer:\n%s", cmd, stdoutOf(t, res))
+		}
 	}
-	if !strings.Contains(stdoutOf(t, res), "TOKEN=\"writer-token\"") {
-		t.Fatalf("exec should run as writer:\n%s", stdoutOf(t, res))
+}
+
+func TestAwaitsValue(t *testing.T) {
+	for a, want := range map[string]bool{
+		"-l": true, "-c": true, "-n": true, "--selector": true, "--pod-running-timeout": true,
+		"--unknown": true, "--": true, "-ic": true, "-x": true,
+		"-i": false, "-it": false, "-cfoo": false, "-c=foo": false, "--selector=x": false,
+		"--stdin": false, "--tty": false, "--command": false, "--insecure-skip-tls-verify": false,
+		"--insecure_skip_tls_verify": false, "pod": false, "-": false, "": false,
+	} {
+		if got := awaitsValue(a); got != want {
+			t.Errorf("awaitsValue(%q) = %v, want %v", a, got, want)
+		}
+	}
+}
+
+func TestNormalizeFlag(t *testing.T) {
+	for in, want := range map[string]string{
+		"--as_group":              "--as-group",
+		"--as_group=a_b":          "--as-group=a_b",
+		"--insecure_skip_tls_ver": "--insecure-skip-tls-ver",
+		"-l":                      "-l",
+		"app_name":                "app_name",
+		"-l=a_b":                  "-l=a_b",
+	} {
+		if got := normalizeFlag(in); got != want {
+			t.Errorf("normalizeFlag(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
