@@ -858,8 +858,9 @@ OpenTelemetry Collector service name - handles fullnameOverride/nameOverride for
 {{- end -}}
 
 {{/*
-kubewatch is deployed only while the runner does not watch the cluster itself:
-with runner.k8sWatch.enabled the runner ignores kubewatch's posts anyway.
+kubewatch is deployed only while the runner does not watch the cluster itself
+(runner.k8sWatch.enabled=false, no longer the default): with the watch on, the
+runner ignores kubewatch's posts anyway.
 */}}
 {{- define "nudgebee-agent.kubewatchDeployed" -}}
 {{- if and .Values.kubewatch.enabled (not .Values.runner.k8sWatch.enabled) }}true{{ end -}}

@@ -10,7 +10,7 @@
 
 openshift:
   enabled: true
-  # SCC for the runner and the forwarder (uid 1000, no host access).
+  # SCC for the runner and, when deployed, the deprecated forwarder (uid 1000, no host access).
   createScc: true
   # SCC for the node-agent: privileged, hostPID, hostPath. The node-agent is on
   # by default and cannot start without it. Set this to false together with

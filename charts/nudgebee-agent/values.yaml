@@ -55,12 +55,15 @@ globalConfig:
 enableServiceMonitors: true
 # parameters for the nudgebee forwarder deployment
 kubewatch:
-  # Deploys kubewatch (the `forwarder` Deployment, its ServiceAccount,
-  # ClusterRole, ClusterRoleBinding and ConfigMap), which posts every
-  # Kubernetes change to the runner for alert matching. Not deployed when
-  # runner.k8sWatch.enabled=true, where the runner watches the cluster itself;
-  # config.namespace and config.resource below then apply to that watch.
-  # Setting both false is rejected: nothing would raise change alerts.
+  # DEPRECATED, and not deployed by default: the runner watches the cluster
+  # itself (runner.k8sWatch.enabled=true). kubewatch (the `forwarder`
+  # Deployment, its ServiceAccount, ClusterRole, ClusterRoleBinding and
+  # ConfigMap) is deployed only when runner.k8sWatch.enabled=false, and then
+  # posts every Kubernetes change to the runner for alert matching. It will be
+  # removed from the chart in a later release.
+  # config.namespace and config.resource below apply to whichever of the two
+  # watches the cluster. Setting both enabled flags false is rejected: nothing
+  # would raise change alerts.
   enabled: true
   image:
     repository: ghcr.io/nudgebee/kubewatch
@@ -230,13 +233,12 @@ runner:
     # kubewatchQueueMaxBytes: 67108864  # bytes of waiting kubewatch events (64 MiB); beyond it they are shed
     # eventsCache: true            # serve Finding event tables from an Event informer instead of API Lists
   # The runner watches the Kubernetes objects its alert matchers read, with its
-  # own informers, instead of receiving them from kubewatch. While on, the
-  # runner ignores kubewatch's posts, so set kubewatch.enabled=false with it.
-  # The runner watches the cluster itself and matches changes, instead of
-  # kubewatch posting them; kubewatch is then not deployed. Covers the same
-  # namespace and kinds as kubewatch.config.namespace / kubewatch.config.resource.
+  # own informers, and matches their changes itself; kubewatch is then not
+  # deployed. Covers the namespace and kinds in kubewatch.config.namespace /
+  # kubewatch.config.resource. Set false to go back to kubewatch posting the
+  # changes (deprecated; see kubewatch above).
   k8sWatch:
-    enabled: false
+    enabled: true
     # workers: 8          # workers matching changes; one object is never matched by two at once
     # maxPending: 10000   # objects with changes waiting; updates to one object coalesce; beyond it changes are shed and counted
     # Custom resources whose changes are reported as configuration changes,

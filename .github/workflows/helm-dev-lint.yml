@@ -68,6 +68,10 @@ jobs:
           # references, so render the collector-off variant too and check it.
           helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent \
             --set opentelemetry-collector.enabled=false > /tmp/rendered-no-otel.yaml
+          # kubewatch (the forwarder) is rendered only with the runner's own
+          # watch off; render that variant so the checks below cover it too.
+          helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent \
+            --set runner.k8sWatch.enabled=false > /tmp/rendered-kubewatch.yaml
 
       # Guards a whole bug class: a workload referencing a Secret/ConfigMap the
       # release does not create. kubelet cannot resolve the reference, so the pod
@@ -78,7 +82,7 @@ jobs:
       - name: Assert no workload references a Secret/ConfigMap the release omits
         run: |
           pip install pyyaml
-          python - /tmp/rendered.yaml /tmp/rendered-no-otel.yaml <<'PY'
+          python - /tmp/rendered.yaml /tmp/rendered-no-otel.yaml /tmp/rendered-kubewatch.yaml <<'PY'
           import sys, yaml
 
           POD_OWNERS = {'Deployment', 'DaemonSet', 'StatefulSet', 'Job', 'CronJob', 'ReplicaSet'}
@@ -199,7 +203,10 @@ jobs:
       # clickhouse.image.pullSecrets takes names and {name: ...} entries.
       - name: Assert pull secrets reach every pod
         run: |
+          # runner.k8sWatch.enabled=false renders the (deprecated) forwarder,
+          # which is not deployed by default, so its pull secrets are checked too.
           rendered="$(helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent \
+            --set runner.k8sWatch.enabled=false \
             --set 'global.imagePullSecrets[0].name=ci-global' \
             --set 'clickhouse.image.pullSecrets[0].name=ci-map' \
             --set 'clickhouse.image.pullSecrets[1]=ci-plain')"
@@ -820,7 +827,7 @@ jobs:
           # Every ServiceAccount the chart renders, with every optional part on,
           # must be refused as an existingServiceAccount. A new chart or subchart
           # account missing from nudgebee-agent.renderedServiceAccounts fails here.
-          accounts="$(render -f /tmp/scoped.yaml --set runner.scriptPods.allowWrite=true | yq -N 'select(.kind == "ServiceAccount") | .metadata.name' | grep . | sort -u)"
+          accounts="$(render -f /tmp/scoped.yaml --set runner.scriptPods.allowWrite=true --set runner.k8sWatch.enabled=false | yq -N 'select(.kind == "ServiceAccount") | .metadata.name' | grep . | sort -u)"
           [ "$(wc -l <<<"$accounts")" -ge 10 ] || fail "reserved loop: only [$accounts] rendered"
           for sa in $accounts default; do
             expect_fail 'is an account this chart renders' -f /tmp/scoped.yaml --set runner.scriptPods.allowWrite=true \
@@ -847,4 +854,4 @@ jobs:
             -schema-location default \
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
             -skip SecurityContextConstraints \
-            /tmp/rendered.yaml /tmp/rendered-no-otel.yaml
+            /tmp/rendered.yaml /tmp/rendered-no-otel.yaml /tmp/rendered-kubewatch.yaml
