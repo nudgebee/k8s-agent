@@ -13,7 +13,7 @@ Helm chart for the NudgeBee Kubernetes agent. The agent runs in your cluster, co
 | Component | Purpose |
 | --- | --- |
 | `runner` | Connects to the NudgeBee backend over WebSocket; executes diagnostic and remediation actions in-cluster (source: [`runner/`](runner/)) |
-| `kubewatch` (forwarder) | Streams Kubernetes resource changes to the runner |
+| `kubewatch` (forwarder) | Deprecated; deployed only with `runner.k8sWatch.enabled=false`. Streams Kubernetes resource changes to the runner, which by default watches the cluster itself |
 | `node-agent` (DaemonSet) | Per-node logs, profiles, and traces collector (eBPF-based) |
 | `opentelemetry-collector` (subchart) | Receives OTLP signals from `node-agent` and exports to ClickHouse |
 | `clickhouse` (StatefulSet) | Local store for traces / logs / metrics (7-day TTL by default), on the official ClickHouse image |
@@ -114,6 +114,21 @@ helm upgrade nudgebee-agent nudgebee-agent/nudgebee-agent -n nudgebee-agent \
 ```
 
 To turn it off, upgrade without this file and without `--reuse-values`.
+
+### Kubernetes change alerts: the runner watches the cluster
+
+The runner watches the cluster itself and raises Kubernetes change alerts
+(crash loops, OOM kills, failed Jobs, node and config changes) from its own
+informers. The kubewatch `forwarder` Deployment, its ServiceAccount,
+ClusterRole, ClusterRoleBinding and ConfigMap are no longer deployed.
+`kubewatch.config.namespace` and `kubewatch.config.resource` still choose what
+is watched.
+
+An upgrade with `--reuse-values` keeps the earlier release's
+`runner.k8sWatch.enabled=false` and so keeps kubewatch. To switch, upgrade with
+`--reset-then-reuse-values` or `--set runner.k8sWatch.enabled=true`. To keep
+kubewatch on purpose, set `runner.k8sWatch.enabled=false`. That fallback is
+deprecated and will be removed in a later release.
 
 ### Upgrading from 0.1.32 or earlier
 
@@ -332,7 +347,7 @@ By default, the agent forwards:
 - Cluster and node metrics (via Prometheus scrape)
 - Logs, traces, and profiles from `node-agent` (configurable; sensitive HTTP headers are redacted via the `SENSITIVE_HEADERS` env var)
 
-Secrets are explicitly **not** watched by the kubewatch forwarder (`kubewatch.config.resource.secret: false`).
+Secrets are explicitly **not** watched, by the runner's change watch or by the deprecated kubewatch forwarder (`kubewatch.config.resource.secret: false`).
 
 ## Contributing
 
