@@ -236,8 +236,9 @@ func TestContainerRuntimeFor(t *testing.T) {
 		// k3s ships an embedded containerd at a different host path.
 		{"containerd://1.7.13-k3s1", "containerd", "/run/k3s/containerd"},
 		{"k3s://1.7.13", "k3s", "/run/k3s/containerd"},
+		{"cri-o://1.35.2-3.rhaos4.22.git1234567.el9", "crio", "/var/lib/containers/storage"},
 		// Bare runtime name with no scheme — tolerated.
-		{"crio", "crio", "/run/containerd"},
+		{"crio", "crio", "/var/lib/containers/storage"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.runtimeVer, func(t *testing.T) {
@@ -331,6 +332,10 @@ func TestBuildDebuggerPod_HasRequiredSecurityContext(t *testing.T) {
 	}
 	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
 		t.Errorf("RestartPolicy = %v; want Never", pod.Spec.RestartPolicy)
+	}
+	// 60s profile: 300s to become ready + 60s + 600s grace.
+	if d := pod.Spec.ActiveDeadlineSeconds; d == nil || *d != 960 {
+		t.Errorf("ActiveDeadlineSeconds = %v; want 960 so an orphaned privileged pod stops on its own", d)
 	}
 	c := pod.Spec.Containers[0]
 	if c.SecurityContext == nil || c.SecurityContext.Privileged == nil || !*c.SecurityContext.Privileged {

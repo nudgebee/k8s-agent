@@ -408,3 +408,46 @@ func TestHandle_ReportsScriptExitCode(t *testing.T) {
 		})
 	}
 }
+
+func TestHandle_PodDeadlineOutlastsTheWait(t *testing.T) {
+	for _, tc := range []struct {
+		wait any
+		want int64
+	}{{nil, 180}, {float64(0), 180}, {float64(10), 720}, {10, 720}, {float64(1440), 86520}} {
+		r, cs := newTestRunner(nil)
+		params := map[string]any{"image": "img", "command": "echo hi"}
+		if tc.wait != nil {
+			params["wait_threshold"] = tc.wait
+		}
+		if _, err := r.Handle(context.Background(), params); err != nil {
+			t.Fatal(err)
+		}
+		var got *int64
+		for _, a := range cs.Actions() {
+			if c, ok := a.(k8stesting.CreateAction); ok {
+				if pod, ok := c.GetObject().(*corev1.Pod); ok {
+					got = pod.Spec.ActiveDeadlineSeconds
+				}
+			}
+		}
+		if got == nil || *got != tc.want {
+			t.Errorf("wait_threshold %v: ActiveDeadlineSeconds = %v; want %d", tc.wait, got, tc.want)
+		}
+	}
+}
+
+func TestHandle_RefusesWaitOver24Hours(t *testing.T) {
+	for _, wait := range []any{float64(1441), 1441, 1e30} {
+		r, cs := newTestRunner(nil)
+		out, err := r.Handle(context.Background(), map[string]any{"image": "img", "command": "echo hi", "wait_threshold": wait})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, _ := json.Marshal(out); !strings.Contains(string(resp), "wait_threshold is over the maximum") {
+			t.Errorf("wait_threshold %v: response = %s; want it refused", wait, resp)
+		}
+		if n := len(cs.Actions()); n != 0 {
+			t.Errorf("wait_threshold %v: %d Kubernetes calls; want none", wait, n)
+		}
+	}
+}

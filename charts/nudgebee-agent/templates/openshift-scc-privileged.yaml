@@ -17,6 +17,7 @@ allowPrivilegedContainer: true
 allowedCapabilities:
 - SYS_PTRACE
 - SYS_ADMIN
+- DAC_OVERRIDE
 defaultAddCapabilities: null
 fsGroup:
   type: RunAsAny
