@@ -94,6 +94,7 @@ func TestHandleScoped_Refusals(t *testing.T) {
 		{"namespace param", map[string]any{ScopedIdentityParam: "ops", "namespace": "shop"}, nil, 400, "namespace is not accepted", false},
 		{"secret param", map[string]any{ScopedIdentityParam: "ops", "secret": "nb/creds"}, nil, 400, "secret is not accepted", false},
 		{"cluster_access param", map[string]any{ScopedIdentityParam: "ops", "cluster_access": "write"}, nil, 400, "cluster_access is not accepted", false},
+		{"wait over 24 hours", map[string]any{ScopedIdentityParam: "ops", "wait_threshold": 1441.0}, nil, 400, "wait_threshold is over the maximum", false},
 		{"undeclared identity", map[string]any{ScopedIdentityParam: "nope"}, nil, 403, "not declared", false},
 		{"identity without allowScripts", map[string]any{ScopedIdentityParam: "kube-only"}, nil, 403, "does not allow scripts", false},
 		{"mint fails", map[string]any{ScopedIdentityParam: "ops"}, errors.New("serviceaccounts \"team-ops\" not found"), 403, "not found", true},

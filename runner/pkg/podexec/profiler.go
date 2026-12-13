@@ -641,14 +641,19 @@ func targetContainer(pod *corev1.Pod) (containerID, podUID string, err error) {
 // containerRuntimeFor picks runtime + host runtime path from the node's
 // containerRuntimeVersion. The path
 // matters because the profiler pod hostMounts it: stock containerd at
-// /run/containerd; k3s at /run/k3s/containerd. The runtime portion is
-// the prefix before the first ":" ("containerd://1.7.x" → "containerd").
+// /run/containerd; k3s at /run/k3s/containerd; CRI-O (OpenShift) at its
+// storage root. The runtime portion is the prefix before the first ":"
+// ("containerd://1.7.x" → "containerd"), except that the node says "cri-o"
+// where the profiler only accepts "crio".
 func containerRuntimeFor(node *corev1.Node) (runtimeName, runtimePath string) {
 	v := node.Status.NodeInfo.ContainerRuntimeVersion
 	if i := strings.IndexByte(v, ':'); i > 0 {
 		runtimeName = v[:i]
 	} else {
 		runtimeName = v
+	}
+	if runtimeName == "cri-o" || runtimeName == "crio" {
+		return "crio", "/var/lib/containers/storage"
 	}
 	runtimePath = "/run/containerd"
 	if strings.Contains(v, "k3s") {
@@ -925,6 +930,10 @@ type buildDebuggerArgs struct {
 // pod — the one logs are read from and the result file is copied out of.
 const debuggerContainer = "profiler"
 
+// debuggerGraceSeconds is how long the profiler stays up after profiling, so
+// its result file can be copied out.
+const debuggerGraceSeconds = 600
+
 // buildDebuggerPod constructs the privileged profiler pod the action
 // spawns on the target node.
 // — same /app/agent command, same args, same hostPath volumes.
@@ -939,7 +948,7 @@ func buildDebuggerPod(a buildDebuggerArgs) *corev1.Pod {
 		"--event-type", "itimer",
 		"--profiling-tool", string(a.Tool),
 		"--output-type", string(a.Output),
-		"--grace-period-ending", "600s",
+		"--grace-period-ending", fmt.Sprintf("%ds", debuggerGraceSeconds),
 		"--duration", fmt.Sprintf("%ds", a.DurationSeconds),
 		"--compressor-type", "gzip",
 	}
@@ -976,7 +985,9 @@ func buildDebuggerPod(a buildDebuggerArgs) *corev1.Pod {
 		Spec: corev1.PodSpec{
 			NodeName:      a.NodeName,
 			RestartPolicy: corev1.RestartPolicyNever,
-			HostPID:       true, // profiler reads /proc/<pid> across containers
+			// Stops a privileged pod the agent died before deleting.
+			ActiveDeadlineSeconds: ptr.To(debuggerDeadlineSeconds(a.DurationSeconds)),
+			HostPID:               true, // profiler reads /proc/<pid> across containers
 			// Runs as the workload namespace's default account; it never calls
 			// the API, so it gets no token.
 			AutomountServiceAccountToken: ptr.To(false),
@@ -995,6 +1006,13 @@ func buildDebuggerPod(a buildDebuggerArgs) *corev1.Pod {
 			}},
 		},
 	}
+}
+
+// debuggerDeadlineSeconds outlasts any run the agent still waits on: up to five
+// times the profile length to become ready (see runDebugger), the profile
+// itself, and the grace period in which its result is copied out.
+func debuggerDeadlineSeconds(durationSeconds int) int64 {
+	return int64(durationSeconds)*6 + debuggerGraceSeconds
 }
 
 // generateDebuggerPodName produces a DNS-safe unique name for the

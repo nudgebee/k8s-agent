@@ -67,6 +67,10 @@ func (r *Runner) HandleScoped(ctx context.Context, params map[string]any) (any, 
 	if command == "" {
 		return enrichers.ErrorResponse(ScopedActionName+": command is required", 400), nil
 	}
+	timeout, err := waitTimeout(params)
+	if err != nil {
+		return enrichers.ErrorResponse(fmt.Sprintf("%s: %v", ScopedActionName, err), 400), nil
+	}
 	sa, err := r.Scoped.ServiceAccount(name)
 	if err != nil {
 		return enrichers.ErrorResponse(fmt.Sprintf("%s: %v", ScopedActionName, err), 403), nil
@@ -78,7 +82,7 @@ func (r *Runner) HandleScoped(ctx context.Context, params map[string]any) (any, 
 		return enrichers.ErrorResponse(fmt.Sprintf("%s: %v", ScopedActionName, err), 403), nil
 	}
 	podName, _ := params["pod_name"].(string)
-	return r.run(ctx, params, image, command, podName, r.DefaultNamespace, "", sa, true), nil
+	return r.run(ctx, params, image, command, podName, r.DefaultNamespace, "", sa, true, timeout), nil
 }
 
 // ScopedHandler wires ScopedActionName. Register it as a relay-only action:

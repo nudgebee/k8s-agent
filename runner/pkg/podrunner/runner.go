@@ -13,7 +13,7 @@
 //	env_variables        (map,    optional)  plain key/value env vars
 //	env_from_secret_keys (map,    optional)  informational; ignored at runtime
 //	                                         (envFrom already pulls all keys)
-//	wait_threshold       (number, optional)  pod-completion timeout in minutes (default 1)
+//	wait_threshold       (number, optional)  pod-completion timeout in minutes (default 1, max 1440)
 //
 // Flow:
 //  1. Base64-encode `command` for transport into the pod via ConfigMap.
@@ -134,6 +134,25 @@ func IsWriteRequest(params map[string]any) bool {
 	return err != nil || v == ClusterAccessWrite
 }
 
+// maxWaitMinutes is the longest wait_threshold accepted.
+const maxWaitMinutes = 24 * 60
+
+// waitTimeout returns how long to wait for the script pod. The limit is checked
+// before the conversion, which overflows on a large enough number.
+func waitTimeout(params map[string]any) (time.Duration, error) {
+	minutes := 1.0
+	switch v := params["wait_threshold"].(type) {
+	case float64:
+		minutes = v
+	case int:
+		minutes = float64(v)
+	}
+	if minutes > maxWaitMinutes {
+		return 0, fmt.Errorf("wait_threshold is over the maximum of %d minutes (24 hours)", maxWaitMinutes)
+	}
+	return time.Duration(max(int(minutes), 1)) * time.Minute, nil
+}
+
 // scriptContainerName is the script pod's only container.
 const scriptContainerName = "runner-container"
 
@@ -172,6 +191,10 @@ func (r *Runner) Handle(ctx context.Context, params map[string]any) (any, error)
 	if err != nil {
 		return enrichers.ErrorResponse(err.Error(), 400), nil
 	}
+	timeout, err := waitTimeout(params)
+	if err != nil {
+		return enrichers.ErrorResponse("pod_script_run_enricher: "+err.Error(), 400), nil
+	}
 	serviceAccount, mountToken := r.ServiceAccount, true
 	switch access {
 	case ClusterAccessNone:
@@ -197,22 +220,14 @@ func (r *Runner) Handle(ctx context.Context, params map[string]any) (any, error)
 	if namespace == "" {
 		namespace = r.DefaultNamespace
 	}
-	return r.run(ctx, params, image, command, podName, namespace, secret, serviceAccount, mountToken), nil
+	return r.run(ctx, params, image, command, podName, namespace, secret, serviceAccount, mountToken, timeout), nil
 }
 
 // run creates the script ConfigMap and pod, waits for the pod, reads its logs
 // and cleans both up. It always returns the FindingResponse-shaped map.
-func (r *Runner) run(ctx context.Context, params map[string]any, image, command, podName, namespace, secret, serviceAccount string, mountToken bool) map[string]any {
+func (r *Runner) run(ctx context.Context, params map[string]any, image, command, podName, namespace, secret, serviceAccount string, mountToken bool, timeout time.Duration) map[string]any {
 	if podName == "" {
 		podName = "nb-pod-" + uuid.NewString()
-	}
-
-	waitMinutes := 1
-	if v, ok := params["wait_threshold"].(float64); ok && v >= 1 {
-		waitMinutes = int(v)
-	}
-	if v, ok := params["wait_threshold"].(int); ok && v >= 1 {
-		waitMinutes = v
 	}
 
 	envVars := decodeStringMap(params["env_variables"])
@@ -232,13 +247,13 @@ func (r *Runner) run(ctx context.Context, params map[string]any, image, command,
 	}
 	defer r.deleteConfigMap(namespace, cmName)
 
-	if err := r.createPod(ctx, namespace, podName, image, cmName, secret, serviceAccount, mountToken, envVars); err != nil {
+	if err := r.createPod(ctx, namespace, podName, image, cmName, secret, serviceAccount, mountToken, envVars, timeout); err != nil {
 		return r.failure(params, namespace, podName, image, command, secret,
 			fmt.Sprintf("create pod: %v", err))
 	}
 	defer r.deletePod(namespace, podName)
 
-	logs, exitCode, waitErr := r.waitAndReadLogs(ctx, namespace, podName, time.Duration(waitMinutes)*time.Minute)
+	logs, exitCode, waitErr := r.waitAndReadLogs(ctx, namespace, podName, timeout)
 	if waitErr != nil {
 		return r.failure(params, namespace, podName, image, command, secret,
 			waitErr.Error())
@@ -264,7 +279,11 @@ func (r *Runner) deleteConfigMap(ns, name string) {
 	}
 }
 
-func (r *Runner) createPod(ctx context.Context, ns, name, image, cmName, secret, serviceAccount string, mountToken bool, env map[string]string) error {
+// orphanDeadlineSlack keeps the pod's own deadline behind the agent's timeout,
+// so it never ends a run the agent is still waiting on.
+const orphanDeadlineSlack = 2 * time.Minute
+
+func (r *Runner) createPod(ctx context.Context, ns, name, image, cmName, secret, serviceAccount string, mountToken bool, env map[string]string, timeout time.Duration) error {
 	volume := "script-volume"
 	envFrom := []corev1.EnvFromSource{}
 	if secret != "" {
@@ -287,6 +306,8 @@ func (r *Runner) createPod(ctx context.Context, ns, name, image, cmName, secret,
 			// the account's own automountServiceAccountToken.
 			AutomountServiceAccountToken: ptr.To(mountToken),
 			RestartPolicy:                corev1.RestartPolicyNever,
+			// Stops a pod the agent died before deleting.
+			ActiveDeadlineSeconds: ptr.To(int64((timeout + orphanDeadlineSlack).Seconds())),
 			Containers: []corev1.Container{
 				{
 					Name:            scriptContainerName,
