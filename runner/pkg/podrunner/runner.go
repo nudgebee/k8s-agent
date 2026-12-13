@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,6 +77,8 @@ type Runner struct {
 	AccountID    string        // tenant id; passed through to FindingResponse
 	PollInterval time.Duration // status poll cadence; default 5s
 	Now          func() time.Time
+
+	openShift atomic.Pointer[bool] // nil until the first successful lookup
 }
 
 // New builds a Runner with defaults filled in.
@@ -294,8 +297,9 @@ func (r *Runner) createPod(ctx context.Context, ns, name, image, cmName, secret,
 					ImagePullPolicy: corev1.PullIfNotPresent,
 					Command: []string{"sh", "-c",
 						"base64 -d /mnt/script > /tmp/script.sh && sh /tmp/script.sh"},
-					EnvFrom: envFrom,
-					Env:     envVars,
+					EnvFrom:         envFrom,
+					Env:             envVars,
+					SecurityContext: r.rootSecurityContext(image),
 					VolumeMounts: []corev1.VolumeMount{
 						{Name: volume, MountPath: "/mnt"},
 					},
@@ -314,6 +318,13 @@ func (r *Runner) createPod(ctx context.Context, ns, name, image, cmName, secret,
 		},
 	}
 	_, err := r.Client.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{})
+	// Some cluster policies refuse a pod that asks for root but accept one that
+	// leaves the user to the image.
+	if err != nil && pod.Spec.Containers[0].SecurityContext != nil && refusedByAdmission(err) {
+		slog.Warn("podrunner: root pod refused, retrying with the image's user", "namespace", ns, "name", name, "err", err)
+		pod.Spec.Containers[0].SecurityContext = nil
+		_, err = r.Client.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{})
+	}
 	return err
 }
 
