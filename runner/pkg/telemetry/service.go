@@ -182,6 +182,7 @@ type ClusterStats struct {
 	ProviderProjectID     string `json:"provider_project_id"`
 	ProviderResourceGroup string `json:"provider_resource_group"`
 	ProviderClusterName   string `json:"provider_cluster_name"`
+	ProviderClusterIssuer string `json:"provider_cluster_issuer"`
 }
 
 // Datasources is the snapshot the caller assembles before each tick. Fields
@@ -393,6 +394,7 @@ func (s *Service) postOnce(ctx context.Context) error {
 			ProviderProjectID:     s.Provider.ProjectID,
 			ProviderResourceGroup: s.Provider.ResourceGroup,
 			ProviderClusterName:   s.Provider.ClusterName,
+			ProviderClusterIssuer: s.Provider.TokenIssuer,
 		},
 		ActivityStat: stats,
 		Playbooks:    []any{},

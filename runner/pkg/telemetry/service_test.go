@@ -144,6 +144,7 @@ func TestService_PostsClusterStatsProviderFields(t *testing.T) {
 			AccountNumber: "123456789012",
 			Region:        "us-east-1",
 			Zone:          "us-east-1a",
+			TokenIssuer:   "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE",
 		},
 		Datasources:  func() Datasources { return Datasources{} },
 		LightActions: func() []string { return nil },
@@ -165,6 +166,7 @@ func TestService_PostsClusterStatsProviderFields(t *testing.T) {
 		ProviderAccountNumber: "123456789012",
 		ProviderRegion:        "us-east-1",
 		ProviderZone:          "us-east-1a",
+		ProviderClusterIssuer: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE",
 		// ProjectID / ResourceGroup intentionally empty — must still serialize.
 	}
 	if posted.Stats != want {
@@ -188,6 +190,7 @@ func TestService_PostsClusterStatsProviderFields(t *testing.T) {
 		"provider_project_id",
 		"provider_resource_group",
 		"provider_cluster_name",
+		"provider_cluster_issuer",
 	} {
 		if _, ok := raw.Stats[k]; !ok {
 			t.Errorf("stats missing key %q (omitempty regression?). keys present: %v", k, raw.Stats)
