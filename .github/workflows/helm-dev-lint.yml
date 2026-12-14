@@ -658,17 +658,31 @@ jobs:
 
           # vmalert queries as its own limited ClickHouse user, never the admin.
           assert "-datasource.basicAuth.username=nudgebee_vmalert" in args, args
-          users = find(on, "ConfigMap", "nudgebee-agent-clickhouse-users")["data"]
-          xml = users["30_vmalert_user.xml"]
+          xml = find(on, "ConfigMap", "nudgebee-agent-clickhouse-vmalert-users")["data"]["nudgebee-vmalert.xml"]
           for want in ("<readonly>2</readonly>", "<enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>",
                        "<max_memory_usage>300000000</max_memory_usage>", "<max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>",
                        "<constraints>", "GRANT SELECT, CREATE TEMPORARY TABLE ON *.*", '<password from_env="CLICKHOUSE_ADMIN_PASSWORD"/>'):
               assert want in xml, want
-          assert "30_vmalert_user.xml" not in find(off, "ConfigMap", "nudgebee-agent-clickhouse-users")["data"], "vmalert user rendered while off"
+          assert find(off, "ConfigMap", "nudgebee-agent-clickhouse-vmalert-users") is None, "vmalert user rendered while off"
+
+          # Turning vmalert on, or changing its ClickHouse limits, must not
+          # restart ClickHouse: its users file is outside the hashed config and
+          # always listed (optional) in the pod's users volume.
+          def ch_pod(docs):
+              return find(docs, "StatefulSet", "nudgebee-agent-clickhouse-shard0")["spec"]["template"]
+          _, limit = render("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",
+                            "--set", "vmalert.clickhouse.maxConcurrentQueries=8")
+          _, off_ts = render("--set", "clickhouse.timeseries.enabled=true")
+          assert ch_pod(off_ts) == ch_pod(on) == ch_pod(limit), "vmalert changes the ClickHouse pod template"
+          users_vol = next(v for v in ch_pod(on)["spec"]["volumes"] if v["name"] == "users")
+          assert {"configMap": {"name": "nudgebee-agent-clickhouse-vmalert-users", "optional": True}} in users_vol["projected"]["sources"], users_vol
 
           for args, want in ((("--set", "vmalert.enabled=true"), "clickhouse.timeseries.enabled=true"),
                              (("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",
-                               "--set", "opentelemetry-collector.enabled=false"), "bundled ClickHouse")):
+                               "--set", "opentelemetry-collector.enabled=false"), "bundled ClickHouse"),
+                             # --reuse-values from a chart without vmalert: none of its defaults.
+                             (("--set", "vmalert.enabled=true", "--set", "clickhouse.timeseries.enabled=true",
+                               "--set", "vmalert.image=null", "--set", "vmalert.clickhouse=null"), "--reset-then-reuse-values")):
               out, _ = render(*args)
               assert out.returncode != 0 and want in out.stderr, (args, out.stderr[-300:])
           print("ok: vmalert")

@@ -3,8 +3,10 @@ vmalert evaluates the alert rules on a cluster without Prometheus: it queries
 the bundled ClickHouse's Prometheus API (clickhouse.timeseries) and posts what
 fires to the runner's /api/v2/alerts. There is no Alertmanager.
 
-It queries as the ClickHouse user nudgebee_vmalert (clickhouse-configmap.yaml),
-whose limits are vmalert.clickhouse, with the admin user's password.
+It queries as the ClickHouse user nudgebee_vmalert
+(clickhouse-vmalert-users.yaml), whose limits are vmalert.clickhouse, with the
+admin user's password. The limits protect ClickHouse from load; they do not
+isolate vmalert, which mounts that password.
 
 Rules come from two ConfigMaps, each mounted as a rule file:
   <release>.rules            the default rules (rendered here)
@@ -25,6 +27,19 @@ the same event.
 {{- end }}
 {{- if not (dig "timeseries" "enabled" false .Values.clickhouse) }}
 {{- fail "\n\n[ERROR] vmalert.enabled needs clickhouse.timeseries.enabled=true: without it ClickHouse holds no metrics and serves no Prometheus API to query.\n" }}
+{{- end }}
+{{- /* `helm upgrade --reuse-values` from a chart older than vmalert keeps
+       that release's values, which have none of vmalert's defaults: say so
+       rather than fail on a nil image or render ClickHouse limits of 0. */}}
+{{- $v := .Values.vmalert }}
+{{- $missing := list }}
+{{- range $path := list "image.repository" "image.tag" "evaluationInterval" "configCheckInterval" "clickhouse.maxMemoryUsage" "clickhouse.maxConcurrentQueries" "clickhouse.maxExecutionTime" }}
+{{- $node := $v }}
+{{- range $key := splitList "." $path }}{{ $node = dig $key nil (kindIs "map" $node | ternary $node dict) }}{{ end }}
+{{- if not $node }}{{ $missing = append $missing (printf "vmalert.%s" $path) }}{{ end }}
+{{- end }}
+{{- if $missing }}
+{{- fail (printf "\n\n[ERROR] vmalert.enabled is set but these values are missing: %s. This usually comes from `helm upgrade --reuse-values` from a chart without vmalert, which drops the new chart's defaults: upgrade with --reset-then-reuse-values instead, or set the missing values.\n" (join ", " $missing)) }}
 {{- end }}
 {{- $fullname := include "nudgebee-agent.fullname" . }}
 {{- if .Values.alertmanager.create_nb_default_rules }}
