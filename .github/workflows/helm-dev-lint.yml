@@ -641,7 +641,11 @@ jobs:
           cm = find(on, "ConfigMap", "nudgebee-agent.rules")
           assert cm["metadata"]["labels"]["nudgebee.io/vmalert-rules"] == "true", cm["metadata"]["labels"]
           prom = find(off, "PrometheusRule", "nudgebee-agent.rules")["spec"]["groups"]
-          assert yaml.safe_load(cm["data"]["rules.yaml"])["groups"] == prom, "ConfigMap rules differ from the PrometheusRule's"
+          # The same rules, except the log group: through ClickHouse's PromQL API
+          # it can't run within vmalert's memory cap (_default-rules.tpl).
+          assert any(g["name"] == "kubernetes-apps-logs" for g in prom), "log rule missing from the PrometheusRule"
+          assert yaml.safe_load(cm["data"]["rules.yaml"])["groups"] == [g for g in prom if g["name"] != "kubernetes-apps-logs"], \
+              "ConfigMap rules differ from the PrometheusRule's (minus kubernetes-apps-logs)"
           spec = find(on, "Deployment", "nudgebee-agent-vmalert")["spec"]["template"]["spec"]
           args = spec["containers"][0]["args"]
           for want in ("-rule=/rules/*/rules.yaml",

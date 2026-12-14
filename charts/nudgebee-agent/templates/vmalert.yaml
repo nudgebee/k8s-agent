@@ -55,7 +55,7 @@ metadata:
 data:
   rules.yaml: |
     groups:
-      {{- include "nudgebee-agent.defaultRuleGroups" . | nindent 6 }}
+      {{- include "nudgebee-agent.defaultRuleGroups" (dict "root" . "vmalert" true) | nindent 6 }}
 ---
 {{- end }}
 apiVersion: apps/v1

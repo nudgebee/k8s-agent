@@ -1,9 +1,13 @@
 {{- /*
 The default alert rule groups, as the `groups:` list of a rule file. Rendered
 into the PrometheusRule (prometheus-alert-rule.yaml) for Prometheus, or into the
-<release>.rules ConfigMap (vmalert.yaml) for vmalert, so both get the same rules.
+<release>.rules ConfigMap (vmalert.yaml) for vmalert, so both get the same rules,
+except the log rule (see kubernetes-apps-logs below).
+Called with (dict "root" $ "vmalert" <bool>).
 */ -}}
 {{- define "nudgebee-agent.defaultRuleGroups" -}}
+{{- $vmalert := .vmalert -}}
+{{- with .root -}}
 {{- /*
 Exclusion lists come from .Values.alertmanager.defaultRuleExclusions and are
 compiled into PromQL regexes here.
@@ -172,6 +176,12 @@ emitted unless the install explicitly declares support. See values.yaml.
       annotations:
         summary: Pod stuck in terminating state
         description: "Pod {{`{{ $labels.namespace }}`}}/{{`{{ $labels.pod }}`}} blocked in Terminating state for over 30 minutes."
+{{- /* Left out for vmalert: through ClickHouse's Prometheus API, any query on
+       container_log_messages_total reads every one of its series (container_id,
+       pattern_hash and sample make them many: about 475k on a dev cluster), so
+       it fails at vmalert's 300MB per-query cap whatever the range. Measured
+       on ClickHouse 26.10.4; even a 5m count hit the cap. */}}
+{{- if not $vmalert }}
 # Its own group, evaluated every 2m rather than at the default interval: each
 # evaluation reads 6h of log counts, which is the heaviest query here, and the
 # rule waits 10m before firing anyway.
@@ -217,4 +227,6 @@ emitted unless the install explicitly declares support. See values.yaml.
           than the 6h average. App: {{`{{ $labels.app_id }}`}}
       labels:
         severity: warning
+{{- end }}
+{{- end }}
 {{- end }}

@@ -24,5 +24,5 @@ metadata:
     component: prometheus-rules
 spec:
   groups:
-    {{- include "nudgebee-agent.defaultRuleGroups" . | nindent 4 }}
+    {{- include "nudgebee-agent.defaultRuleGroups" (dict "root" . "vmalert" false) | nindent 4 }}
 {{- end }}
