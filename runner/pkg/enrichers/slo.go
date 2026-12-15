@@ -2,9 +2,11 @@ package enrichers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -43,11 +45,20 @@ func (s *SLOEnricher) Handler() dispatch.Handler {
 	return func(ctx context.Context, params map[string]any) (any, error) {
 		reports, err := s.compute(ctx, params)
 		if err != nil {
-			return map[string]any{
+			status := http.StatusInternalServerError
+			var badConfig sloBadConfig
+			switch {
+			case errors.As(err, &badConfig):
+				status = http.StatusBadRequest
+			case errors.Is(ctx.Err(), context.DeadlineExceeded):
+				status = http.StatusGatewayTimeout
+			}
+			return nil, dispatch.Fail(status, err.Error(), map[string]any{
 				"success": false,
 				"data":    []any{},
 				"msg":     err.Error(),
-			}, nil
+				"error":   err.Error(),
+			})
 		}
 		return map[string]any{
 			"success": true,
@@ -55,6 +66,12 @@ func (s *SLOEnricher) Handler() dispatch.Handler {
 		}, nil
 	}
 }
+
+// sloBadConfig is an slo_config the run cannot use (missing, unknown method,
+// missing filter): the caller's input, not a Prometheus failure.
+type sloBadConfig struct{ error }
+
+func (e sloBadConfig) Unwrap() error { return e.error }
 
 // sloConfig is the SLOConfig dataclass mirror. All fields read from the
 // action_params.slo_config map.
@@ -75,7 +92,7 @@ type sloConfig struct {
 func (s *SLOEnricher) compute(ctx context.Context, params map[string]any) ([]map[string]any, error) {
 	rawCfg, _ := params["slo_config"].(map[string]any)
 	if len(rawCfg) == 0 {
-		return nil, fmt.Errorf("slo_generator: slo_config is required")
+		return nil, sloBadConfig{fmt.Errorf("slo_generator: slo_config is required")}
 	}
 	cfg := parseSLOConfig(rawCfg)
 	if cfg.Window <= 0 {
@@ -92,7 +109,7 @@ func (s *SLOEnricher) compute(ctx context.Context, params map[string]any) ([]map
 	startTime := endTime.Add(-time.Duration(cfg.Window) * time.Second)
 
 	if _, err := buildSLOQueries(cfg); err != nil {
-		return nil, err
+		return nil, sloBadConfig{err}
 	}
 	// Instant queries at endTime, so the counts cover exactly the window the
 	// report's start_time/end_time name. A failed query fails the run: a report

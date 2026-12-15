@@ -123,17 +123,19 @@ func TestLogsEnricher_WorkloadFallback(t *testing.T) {
 func TestLogsEnricher_MissingNameErrors(t *testing.T) {
 	cs := fake.NewClientset()
 	l := NewLogsEnricher(cs, "acc-1")
-	resp, _ := l.Handle(context.Background(), map[string]any{"namespace": "x"})
-	if resp.(map[string]any)["success"] != false {
-		t.Error("expected success=false for missing name")
+	resp, err := l.Handle(context.Background(), map[string]any{"namespace": "x"})
+	f := failure(t, resp, err)
+	if f.Status != 400 || f.Body["success"] != false {
+		t.Errorf("failure = %d %v; want 400 with success=false", f.Status, f.Body)
 	}
 }
 
 func TestLogsEnricher_NilClientErrors(t *testing.T) {
 	l := NewLogsEnricher(nil, "acc-1")
-	resp, _ := l.Handle(context.Background(), map[string]any{"name": "x", "namespace": "y"})
-	if resp.(map[string]any)["success"] != false {
-		t.Error("expected success=false when kube client unavailable")
+	resp, err := l.Handle(context.Background(), map[string]any{"name": "x", "namespace": "y"})
+	f := failure(t, resp, err)
+	if f.Status != 503 || f.Body["success"] != false {
+		t.Errorf("failure = %d %v; want 503 with success=false", f.Status, f.Body)
 	}
 }
 

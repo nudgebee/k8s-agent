@@ -44,42 +44,42 @@ type Scoped struct {
 // nothing from a Secret.
 func (r *Runner) HandleScoped(ctx context.Context, params map[string]any) (any, error) {
 	if r.Client == nil {
-		return enrichers.ErrorResponse("podrunner: kubernetes client not configured", 500), nil
+		return nil, enrichers.Fail("podrunner: kubernetes client not configured", 500)
 	}
 	if r.Scoped == nil || r.Scoped.ServiceAccount == nil || r.Scoped.Mint == nil {
-		return enrichers.ErrorResponse(ScopedActionName+": scoped identities are not set up on this agent (runner.scopedIdentities needs runner.splitIdentities)", 403), nil
+		return nil, enrichers.Fail(ScopedActionName+": scoped identities are not set up on this agent (runner.scopedIdentities needs runner.splitIdentities)", 403)
 	}
 	raw, present := params[ScopedIdentityParam]
 	name, ok := raw.(string)
 	if !present || !ok || name == "" {
-		return enrichers.ErrorResponse(fmt.Sprintf("%s: %s is required and must be a string", ScopedActionName, ScopedIdentityParam), 400), nil
+		return nil, enrichers.Fail(fmt.Sprintf("%s: %s is required and must be a string", ScopedActionName, ScopedIdentityParam), 400)
 	}
 	for _, p := range scopedRefusedParams {
 		if v, set := params[p]; set && v != nil && v != "" {
-			return enrichers.ErrorResponse(fmt.Sprintf("%s: %s is not accepted: a scoped script pod runs in the agent's namespace as the identity, with no Secret mounted", ScopedActionName, p), 400), nil
+			return nil, enrichers.Fail(fmt.Sprintf("%s: %s is not accepted: a scoped script pod runs in the agent's namespace as the identity, with no Secret mounted", ScopedActionName, p), 400)
 		}
 	}
 	image, _ := params["image"].(string)
 	command, _ := params["command"].(string)
 	if image == "" {
-		return enrichers.ErrorResponse(ScopedActionName+": image is required", 400), nil
+		return nil, enrichers.Fail(ScopedActionName+": image is required", 400)
 	}
 	if command == "" {
-		return enrichers.ErrorResponse(ScopedActionName+": command is required", 400), nil
+		return nil, enrichers.Fail(ScopedActionName+": command is required", 400)
 	}
 	timeout, err := waitTimeout(params)
 	if err != nil {
-		return enrichers.ErrorResponse(fmt.Sprintf("%s: %v", ScopedActionName, err), 400), nil
+		return nil, enrichers.Fail(fmt.Sprintf("%s: %v", ScopedActionName, err), 400)
 	}
 	sa, err := r.Scoped.ServiceAccount(name)
 	if err != nil {
-		return enrichers.ErrorResponse(fmt.Sprintf("%s: %v", ScopedActionName, err), 403), nil
+		return nil, enrichers.Fail(fmt.Sprintf("%s: %v", ScopedActionName, err), 403)
 	}
 	if _, ok := r.Scoped.AllowScripts[name]; !ok {
-		return enrichers.ErrorResponse(fmt.Sprintf("%s: scoped identity %q does not allow scripts (runner.scopedIdentities[].allowScripts)", ScopedActionName, name), 403), nil
+		return nil, enrichers.Fail(fmt.Sprintf("%s: scoped identity %q does not allow scripts (runner.scopedIdentities[].allowScripts)", ScopedActionName, name), 403)
 	}
 	if err := r.Scoped.Mint(ctx, name); err != nil {
-		return enrichers.ErrorResponse(fmt.Sprintf("%s: %v", ScopedActionName, err), 403), nil
+		return nil, enrichers.Fail(fmt.Sprintf("%s: %v", ScopedActionName, err), 403)
 	}
 	podName, _ := params["pod_name"].(string)
 	return r.run(ctx, params, image, command, podName, r.DefaultNamespace, "", sa, true, timeout), nil
