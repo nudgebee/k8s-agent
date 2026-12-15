@@ -73,6 +73,8 @@ type Checker struct {
 }
 
 type alertState struct {
+	rule         Rule
+	disk         disk      // as last read
 	pendingSince time.Time // first check over the threshold in this run of checks
 	firingSince  time.Time // zero while not firing
 	resolvesLeft int       // resolves still to send for the firing that ended
@@ -104,15 +106,24 @@ func (c *Checker) Run(ctx context.Context) {
 // Check reads the disks once and sends the alerts that are firing or have just
 // resolved. A failed read changes nothing: silence while ClickHouse is down is
 // not a resolve.
+//
+// The state lives in memory, so a runner that restarts while an alert fires
+// does not know it fired. Its first read therefore resolves every alert whose
+// disk is under the threshold, once: the collector closes the open event of
+// that alert's fingerprint (its labels, which a restart does not change), and
+// stores nothing when there is none. A disk that leaves system.disks while
+// firing is resolved too.
 func (c *Checker) Check(ctx context.Context, now time.Time) {
 	disks, err := c.disks(ctx)
 	if err != nil {
 		c.logger().Warn("clickhouse disk check: read system.disks", "err", err)
 		return
 	}
-	if c.state == nil {
+	first := c.state == nil
+	if first {
 		c.state = map[string]*alertState{}
 	}
+	seen := map[string]bool{}
 	// A firing alert says it ends a few checks ahead; vmalert does the same, and
 	// the forwarder reads an endsAt in the future as firing.
 	endsAt := now.Add(4 * c.interval())
@@ -120,11 +131,16 @@ func (c *Checker) Check(ctx context.Context, now time.Time) {
 	for _, d := range disks {
 		for _, r := range Rules {
 			key := r.Name + "|" + d.name
+			seen[key] = true
 			s := c.state[key]
 			if s == nil {
-				s = &alertState{}
+				s = &alertState{rule: r}
+				if first {
+					s.resolvesLeft, s.lastStartsAt = 1, now
+				}
 				c.state[key] = s
 			}
+			s.disk = d
 			if d.used > r.Threshold {
 				if s.pendingSince.IsZero() {
 					s.pendingSince = now
@@ -148,6 +164,21 @@ func (c *Checker) Check(ctx context.Context, now time.Time) {
 				out = append(out, c.alert(r, d, s.lastStartsAt, now))
 			}
 		}
+	}
+	for key, s := range c.state {
+		if seen[key] {
+			continue
+		}
+		if !s.firingSince.IsZero() {
+			s.lastStartsAt, s.firingSince, s.resolvesLeft = s.firingSince, time.Time{}, resolveRepeats
+		}
+		s.pendingSince = time.Time{}
+		if s.resolvesLeft > 0 {
+			s.resolvesLeft--
+			out = append(out, c.alert(s.rule, s.disk, s.lastStartsAt, now))
+			continue
+		}
+		delete(c.state, key)
 	}
 	if len(out) == 0 {
 		return
