@@ -683,7 +683,7 @@ nodeAgent:
   image:
     repository: ghcr.io/nudgebee/node-agent
     pullPolicy: IfNotPresent
-    tag: 0.1.17
+    tag: 0.1.20
   resources:
     requests:
       cpu: "100m"
