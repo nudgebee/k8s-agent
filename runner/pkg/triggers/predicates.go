@@ -538,10 +538,16 @@ func podContainerConfigErrorMatcher() MatcherSpec {
 	}
 }
 
+// containerConfigError is one container waiting on CreateContainerConfigError.
+type containerConfigError struct {
+	name    string
+	message string // the kubelet's, e.g. `configmap "app-config" not found`
+}
+
 // containersInConfigError returns, in status order, the containers waiting
 // with reason CreateContainerConfigError and the kubelet's message for each.
-func containersInConfigError(obj map[string]any) [][2]string {
-	var out [][2]string
+func containersInConfigError(obj map[string]any) []containerConfigError {
+	var out []containerConfigError
 	if obj == nil {
 		return out
 	}
@@ -553,7 +559,7 @@ func containersInConfigError(obj map[string]any) [][2]string {
 		}
 		name, _ := cs["name"].(string)
 		msg, _ := w["message"].(string)
-		out = append(out, [2]string{name, msg})
+		out = append(out, containerConfigError{name: name, message: msg})
 	}
 	return out
 }
@@ -564,9 +570,9 @@ func containersInConfigError(obj map[string]any) [][2]string {
 func containerConfigErrorEnrichBlocks(obj, _ map[string]any, _ EnrichContext) []EvidenceBlock {
 	var blocks []EvidenceBlock
 	for _, c := range containersInConfigError(obj) {
-		blocks = append(blocks, headerBlock(fmt.Sprintf("CreateContainerConfigError in container %s", c[0])))
-		if c[1] != "" {
-			blocks = append(blocks, markdownBlock(fmt.Sprintf("*Reason:* %s", c[1])))
+		blocks = append(blocks, headerBlock(fmt.Sprintf("CreateContainerConfigError in container %s", c.name)))
+		if c.message != "" {
+			blocks = append(blocks, markdownBlock(fmt.Sprintf("*Reason:* %s", c.message)))
 		}
 	}
 	return blocks
