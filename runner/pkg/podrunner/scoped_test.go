@@ -107,12 +107,10 @@ func TestHandleScoped_Refusals(t *testing.T) {
 				p[k] = v
 			}
 			out, err := r.HandleScoped(context.Background(), p)
-			if err != nil {
-				t.Fatalf("HandleScoped: %v", err)
-			}
-			m, _ := out.(map[string]any)
-			if m["success"] != false || m["error_code"] != tc.wantCode {
-				t.Fatalf("response = %v; want success=false error_code=%d", m, tc.wantCode)
+			f := refusal(t, out, err)
+			m := f.Body
+			if f.Status != tc.wantCode || m["success"] != false || m["error_code"] != tc.wantCode {
+				t.Fatalf("failure = %d %v; want %d with success=false error_code=%d", f.Status, m, tc.wantCode, tc.wantCode)
 			}
 			if msg, _ := m["msg"].(string); !strings.Contains(msg, tc.wantMsg) {
 				t.Errorf("msg = %q, want it to contain %q", msg, tc.wantMsg)
@@ -140,11 +138,11 @@ func TestHandleScoped_EmptyOptionalParamsAreNotRefused(t *testing.T) {
 
 func TestHandleScoped_NotSetUpRefuses(t *testing.T) {
 	r, cs := newTestRunner(nil)
-	out, _ := r.HandleScoped(context.Background(), map[string]any{
+	out, err := r.HandleScoped(context.Background(), map[string]any{
 		"image": "busybox:1.36", "command": "echo hi", ScopedIdentityParam: "ops",
 	})
-	if m, _ := out.(map[string]any); m["success"] != false || m["error_code"] != 403 {
-		t.Fatalf("response = %v, want a 403 refusal", out)
+	if f := refusal(t, out, err); f.Status != 403 || f.Body["success"] != false || f.Body["error_code"] != 403 {
+		t.Fatalf("failure = %d %v, want a 403 refusal", f.Status, f.Body)
 	}
 	if podCreated(cs) {
 		t.Error("a pod was created")

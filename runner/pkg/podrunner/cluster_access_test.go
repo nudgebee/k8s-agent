@@ -87,12 +87,9 @@ func TestHandle_ClusterAccess_Refusals(t *testing.T) {
 			r, cs := newTestRunner(nil)
 			r.WriteServiceAccount = tc.writerSA
 			out, err := r.Handle(context.Background(), scriptParams(tc.access))
-			if err != nil {
-				t.Fatalf("Handle: %v", err)
-			}
-			m, _ := out.(map[string]any)
-			if m["success"] != false || m["error_code"] != tc.wantCode {
-				t.Errorf("response = %v; want success=false error_code=%d", m, tc.wantCode)
+			f := refusal(t, out, err)
+			if f.Status != tc.wantCode || f.Body["success"] != false || f.Body["error_code"] != tc.wantCode {
+				t.Errorf("failure = %d %v; want %d with success=false error_code=%d", f.Status, f.Body, tc.wantCode, tc.wantCode)
 			}
 			if podCreated(cs) {
 				t.Error("a pod was created for a refused request")

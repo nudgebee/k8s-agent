@@ -231,13 +231,13 @@ func TestHandleEnricher_RoutesToQueriesWhenMultiQuery(t *testing.T) {
 // guard for a missing required query.
 func TestHandleEnricher_MissingQueryReturnsErrorShape(t *testing.T) {
 	pe := &PrometheusEnricher{q: &fakeProm{}, accountID: "acc-1"}
-	resp, _ := pe.HandleEnricher(context.Background(), map[string]any{})
-	r := resp.(map[string]any)
-	if r["success"] != false {
-		t.Errorf("expected success=false, got %+v", r)
+	resp, err := pe.HandleEnricher(context.Background(), map[string]any{})
+	f := failure(t, resp, err)
+	if f.Status != 400 {
+		t.Errorf("status = %d; want 400", f.Status)
 	}
-	if r["error_code"] != 400 {
-		t.Errorf("error_code = %v; want 400", r["error_code"])
+	if f.Body["success"] != false || f.Body["error_code"] != 400 {
+		t.Errorf("body = %+v; want success=false error_code=400", f.Body)
 	}
 }
 

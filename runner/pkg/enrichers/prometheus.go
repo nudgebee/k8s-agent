@@ -104,11 +104,11 @@ func (p *PrometheusEnricher) HandleEnricher(ctx context.Context, params map[stri
 	}
 	query, _ := params["promql_query"].(string)
 	if query == "" {
-		return ErrorResponse("Invalid request, prometheus_enricher requires a promql query.", 400), nil
+		return nil, Fail("Invalid request, prometheus_enricher requires a promql query.", 400)
 	}
 	startsAt, endsAt, err := parseDuration(params["duration"])
 	if err != nil {
-		return ErrorResponse(err.Error(), 400), nil
+		return nil, Fail(err.Error(), 400)
 	}
 	instant, _ := params["instant"].(bool)
 
@@ -155,12 +155,12 @@ func (p *PrometheusEnricher) HandleQueriesEnricher(ctx context.Context, params m
 		if q, _ := params["promql_query"].(string); q != "" {
 			rawQueries = []any{map[string]any{"key": "A", "query": q}}
 		} else {
-			return ErrorResponse("Invalid request, prometheus_enricher requires a promql query.", 400), nil
+			return nil, Fail("Invalid request, prometheus_enricher requires a promql query.", 400)
 		}
 	}
 	startsAt, endsAt, err := parseDuration(params["duration"])
 	if err != nil {
-		return ErrorResponse(err.Error(), 400), nil
+		return nil, Fail(err.Error(), 400)
 	}
 	instant, _ := params["instant"].(bool)
 	step := stringStep(params)
