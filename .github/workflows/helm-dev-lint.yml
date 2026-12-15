@@ -745,6 +745,36 @@ jobs:
             || { echo 'filter/drop_log_namespaces is not in the logs pipeline'; exit 1; }
           echo 'ok: logs.collection sets the node-agent endpoint, NODE_NAME and clickhouseLogsCollected together'
 
+      # The ClickHouse disk alerts come from exactly one place: the PrometheusRule
+      # where a Prometheus evaluates it, otherwise the runner's own check
+      # (CLICKHOUSE_DISK_ALERTS_ENABLED). Neither when the rules are switched off,
+      # or when CLICKHOUSE_HOST points at a ClickHouse this chart does not run.
+      - name: Assert the ClickHouse disk alerts come from one place
+        run: |
+          assert() { # <rule-count> <runner-env-count> <helm-args...>
+            rule="$1"; env="$2"; shift 2
+            if ! rendered="$(helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "$@")"; then
+              echo "helm template $*: render failed"
+              exit 1
+            fi
+            got_rule="$(printf '%s\n' "$rendered" | grep -c 'alert: ClickHouseDiskFilling' || true)"
+            got_env="$(printf '%s\n' "$rendered" | grep -c 'name: CLICKHOUSE_DISK_ALERTS_ENABLED' || true)"
+            if [ "$got_rule $got_env" != "$rule $env" ]; then
+              echo "helm template $*: expected rule=$rule runner=$env, got rule=$got_rule runner=$got_env"
+              exit 1
+            fi
+          }
+          assert 1 0
+          assert 0 1 --set enablePrometheusStack=false
+          assert 1 0 --set enablePrometheusStack=false --api-versions monitoring.coreos.com/v1/PrometheusRule
+          assert 0 0 --set clickhouse.metrics.prometheusRule.enabled=false
+          assert 0 0 --set enablePrometheusStack=false \
+            --set 'runner.additional_env_vars[0].name=CLICKHOUSE_HOST' --set 'runner.additional_env_vars[0].value=ch.example'
+          helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent --set enablePrometheusStack=false \
+            | grep -A1 'name: CLICKHOUSE_STATEFULSET' | grep -q 'value: "nudgebee-agent-clickhouse-shard0"' \
+            || { echo 'CLICKHOUSE_STATEFULSET does not name the ClickHouse StatefulSet'; exit 1; }
+          echo 'ok: the ClickHouse disk alerts come from the PrometheusRule or the runner, never both'
+
       # The bundled ClickHouse replaced the Bitnami subchart in place: an upgrade
       # updates the same StatefulSet, and its pod mounts the existing volume.
       # Kubernetes rejects an upgrade that changes the StatefulSet's name,

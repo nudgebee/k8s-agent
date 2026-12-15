@@ -355,6 +355,14 @@ type Config struct {
 	// only (CLICKHOUSE_LOGS_COLLECTED), and reported as clickhouseLogsCollected.
 	ClickHouseLogsCollected bool
 
+	// ClickHouseDiskAlertsEnabled makes the runner read the bundled ClickHouse's
+	// system.disks and raise ClickHouseDiskFilling / ClickHouseDiskAlmostFull
+	// itself (pkg/clickhousedisk). The chart sets it only where its
+	// PrometheusRule with those alerts is not rendered, so they never come twice.
+	// ClickHouseStatefulSet names that ClickHouse in the alerts.
+	ClickHouseDiskAlertsEnabled bool
+	ClickHouseStatefulSet       string
+
 	// ClickHouseReaderUser is a read-only ClickHouse user with query limits, which
 	// the chart creates in the bundled ClickHouse with the admin's password.
 	// query_data uses it; schema changes and the logs table check keep
@@ -515,6 +523,9 @@ func FromEnv() (*Config, error) {
 		ClickHouseLogsTable:        cmp(os.Getenv("CLICKHOUSE_LOGS_TABLE"), "otel_logs"),
 		ClickHouseLogsCollected:    envBool("CLICKHOUSE_LOGS_COLLECTED", false),
 		ClickHouseReaderUser:       os.Getenv("CLICKHOUSE_READER_USER"),
+
+		ClickHouseDiskAlertsEnabled: envBool("CLICKHOUSE_DISK_ALERTS_ENABLED", false),
+		ClickHouseStatefulSet:       os.Getenv("CLICKHOUSE_STATEFULSET"),
 	}
 	c.ClickHouseLogsDatabase = cmp(os.Getenv("CLICKHOUSE_LOGS_DATABASE"), c.ClickHouseDB)
 	c.ClickHouseReaderMaxConcurrentQueries = envInt("CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES", 0)

@@ -225,23 +225,29 @@ func (f *Forwarder) handleVMAlert(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 	received := time.Now()
 
-	f.spawnForward("vmalert", func() {
-		envelopes, dropped, err := f.builder.FromVMAlert(body, f.vmEpisodes, received)
-		if err != nil {
-			f.recordDrop("vmalert", err)
-			return
+	f.spawnForward("vmalert", func() { f.ForwardRuleAlerts("vmalert", body, received) })
+}
+
+// ForwardRuleAlerts forwards rule alerts in vmalert's shape (an Alertmanager v2
+// JSON array with no fingerprint and no status) as Findings, and waits for the
+// sends. vmalert's notifications come here, and so do the alerts the runner
+// evaluates itself (pkg/clickhousedisk). source names the sender in drop counts.
+func (f *Forwarder) ForwardRuleAlerts(source string, body []byte, received time.Time) {
+	envelopes, dropped, err := f.builder.FromVMAlert(body, f.vmEpisodes, received)
+	if err != nil {
+		f.recordDrop(source, err)
+		return
+	}
+	if dropped > 0 {
+		f.Logger.Warn(source+": dropped alerts that failed to build", "count", dropped)
+	}
+	for i := range envelopes {
+		if err := f.forward(context.Background(), &envelopes[i]); err != nil {
+			f.recordDrop(source, err)
+			continue
 		}
-		if dropped > 0 {
-			f.Logger.Warn("vmalert: dropped alerts that failed to build", "count", dropped)
-		}
-		for i := range envelopes {
-			if err := f.forward(context.Background(), &envelopes[i]); err != nil {
-				f.recordDrop("vmalert", err)
-				continue
-			}
-			f.recordForward()
-		}
-	})
+		f.recordForward()
+	}
 }
 
 // handleK8sEvent receives a kubewatch payload at `/api/handle` (or alias)

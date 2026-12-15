@@ -11,9 +11,7 @@ with nudgebee-agent.clickhouse.target. Annotations are left alone, so Prometheus
 templates such as {{ $value }} work there unescaped.
 */ -}}
 {{- $ch := .Values.clickhouse -}}
-{{- $otel := index (default (dict) (index .Values "opentelemetry-collector")) "enabled" -}}
-{{- $scraped := or (and .Values.enableServiceMonitors $ch.nudgebeeServiceMonitor.enabled) $ch.metrics.serviceMonitor.enabled -}}
-{{- if and $ch.enabled $otel $ch.metrics.enabled $scraped $ch.metrics.prometheusRule.enabled $ch.metrics.prometheusRule.rules (or .Values.enablePrometheusStack (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule")) }}
+{{- if include "nudgebee-agent.clickhouse.prometheusRule" . }}
 {{- $rules := list }}
 {{- range deepCopy $ch.metrics.prometheusRule.rules }}
 {{- $_ := set . "expr" (tpl .expr $) }}
