@@ -269,7 +269,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		}
 	}
 	if cfg.LokiURL == "" {
-		if u := disc.FindFirst(ctx, svcdiscover.LokiSelectors); u != "" {
+		if !cfg.LokiDiscoveryEnabled {
+			logger.Info("loki discovery disabled (LOKI_DISCOVERY_ENABLED=false); only LOKI_URL is used")
+		} else if u := disc.FindFirst(ctx, svcdiscover.LokiSelectors); u != "" {
 			cfg.LokiURL = u
 			logger.Info("loki auto-discovered", "url", redact.URL(u))
 		}
