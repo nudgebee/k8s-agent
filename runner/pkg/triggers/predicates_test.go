@@ -1351,7 +1351,7 @@ func unschedulablePod(t *testing.T, ago time.Duration) map[string]any {
 }
 
 func TestPodUnschedulable_FiresBeyondThreshold(t *testing.T) {
-	pod := unschedulablePod(t, podUnschedulableMinDuration+2*time.Minute)
+	pod := unschedulablePod(t, PodUnschedulableMinDuration+2*time.Minute)
 	if !podUnschedulableMatcher().Predicate(pod, nil) {
 		t.Error("predicate should fire once a Pod has been unschedulable past the threshold")
 	}
@@ -1365,6 +1365,17 @@ func TestPodUnschedulable_DoesNotFireBeforeThreshold(t *testing.T) {
 	}
 }
 
+func TestPodUnschedulable_DoesNotFireWhenSchedulingGated(t *testing.T) {
+	pod := asObj(t, `{
+		"metadata":{"name":"job-0","namespace":"batch"},
+		"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"SchedulingGated",
+			"lastTransitionTime":"2020-01-01T00:00:00Z"}]}
+	}`)
+	if podUnschedulableMatcher().Predicate(pod, nil) {
+		t.Error("a pod held back by scheduling gates waits on purpose; it must not fire")
+	}
+}
+
 func TestPodUnschedulable_DoesNotFireWhenScheduled(t *testing.T) {
 	pod := asObj(t, `{
 		"metadata":{"name":"web-0","namespace":"prod"},
@@ -1372,6 +1383,92 @@ func TestPodUnschedulable_DoesNotFireWhenScheduled(t *testing.T) {
 	}`)
 	if podUnschedulableMatcher().Predicate(pod, nil) {
 		t.Error("predicate must not fire for a scheduled pod")
+	}
+}
+
+// ---------- pod_container_config_error ----------
+
+func configErrorPod(t *testing.T, name, rs, reason string) map[string]any {
+	t.Helper()
+	return asObj(t, `{
+		"metadata":{"name":"`+name+`","namespace":"prod",
+			"ownerReferences":[{"kind":"ReplicaSet","name":"`+rs+`","controller":true}]},
+		"status":{"phase":"Pending","containerStatuses":[
+			{"name":"app","image":"r/app:1","ready":false,"restartCount":0,
+			 "state":{"waiting":{"reason":"`+reason+`","message":"configmap \"app-config\" not found"}}}
+		]}
+	}`)
+}
+
+func TestPodContainerConfigError_Fires(t *testing.T) {
+	m := podContainerConfigErrorMatcher()
+	if !m.Predicate(configErrorPod(t, "api-7f9d8c5b6d-x1", "api-7f9d8c5b6d", "CreateContainerConfigError"), nil) {
+		t.Error("predicate should fire for a container waiting on CreateContainerConfigError")
+	}
+	for _, reason := range []string{"ContainerCreating", "CrashLoopBackOff", "ImagePullBackOff", "CreateContainerError"} {
+		if m.Predicate(configErrorPod(t, "api-x", "api-7f9d8c5b6d", reason), nil) {
+			t.Errorf("predicate must not fire for waiting reason %s", reason)
+		}
+	}
+}
+
+func TestPodContainerConfigError_FiresForInitContainer(t *testing.T) {
+	pod := asObj(t, `{
+		"metadata":{"name":"web-0","namespace":"prod"},
+		"status":{"initContainerStatuses":[
+			{"name":"migrate","state":{"waiting":{"reason":"CreateContainerConfigError","message":"secret \"db\" not found"}}}
+		]}
+	}`)
+	if !podContainerConfigErrorMatcher().Predicate(pod, nil) {
+		t.Error("an init container that cannot be configured blocks the pod too")
+	}
+}
+
+func TestPodContainerConfigError_FingerprintIsTheWorkload(t *testing.T) {
+	m := podContainerConfigErrorMatcher()
+	a := m.FingerprintFn(configErrorPod(t, "api-7f9d8c5b6d-x1", "api-7f9d8c5b6d", "CreateContainerConfigError"))
+	b := m.FingerprintFn(configErrorPod(t, "api-7f9d8c5b6d-y2", "api-7f9d8c5b6d", "CreateContainerConfigError"))
+	if a != b {
+		t.Error("two replicas of one rollout must share a fingerprint")
+	}
+	if c := m.FingerprintFn(configErrorPod(t, "web-5d6c7b8a9f-z3", "web-5d6c7b8a9f", "CreateContainerConfigError")); c == a {
+		t.Error("different workloads must not share a fingerprint")
+	}
+}
+
+func TestPodContainerConfigError_EvidenceNamesWhatIsMissing(t *testing.T) {
+	blocks := containerConfigErrorEnrichBlocks(configErrorPod(t, "api-x", "api-7f9d8c5b6d", "CreateContainerConfigError"), nil, EnrichContext{})
+	if len(blocks) != 2 {
+		t.Fatalf("blocks = %d; want header + reason", len(blocks))
+	}
+	if blocks[0]["data"] != "CreateContainerConfigError in container app" {
+		t.Errorf("header = %v", blocks[0]["data"])
+	}
+	if blocks[1]["data"] != `*Reason:* configmap "app-config" not found` {
+		t.Errorf("reason = %v", blocks[1]["data"])
+	}
+}
+
+func TestEngine_FiresContainerConfigError(t *testing.T) {
+	eng := NewEngine(Builtins(), time.Now().Add(-time.Hour))
+	pod := configErrorPod(t, "api-x", "api-7f9d8c5b6d", "CreateContainerConfigError")
+	names := matchNames(eng.Match(IncomingK8sEvent{Operation: "update", Kind: "Pod", Obj: pod, OldObj: pod}))
+	if !contains(names, "pod_container_config_error") {
+		t.Errorf("matches = %v; want pod_container_config_error", names)
+	}
+}
+
+// A pod re-sent by the k8s watch's re-check arrives with the same object on
+// both sides; once past the wait, it must fire.
+func TestEngine_FiresUnschedulableOnRecheck(t *testing.T) {
+	eng := NewEngine(Builtins(), time.Now().Add(-time.Hour))
+	pod := unschedulablePod(t, PodUnschedulableMinDuration+30*time.Second)
+	names := matchNames(eng.Match(IncomingK8sEvent{Operation: "update", Kind: "Pod", Obj: pod, OldObj: pod}))
+	if !contains(names, "pod_unschedulable") {
+		t.Errorf("matches = %v; want pod_unschedulable", names)
+	}
+	if again := eng.Match(IncomingK8sEvent{Operation: "update", Kind: "Pod", Obj: pod, OldObj: pod}); len(again) != 0 {
+		t.Errorf("the next re-check pass must be rate-limited; got %v", matchNames(again))
 	}
 }
 

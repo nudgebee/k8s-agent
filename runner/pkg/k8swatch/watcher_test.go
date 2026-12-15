@@ -348,3 +348,98 @@ type gaugeMetrics struct{ last atomic.Int64 }
 
 func (g *gaugeMetrics) OnK8sWatchEvent(string, string) {}
 func (g *gaugeMetrics) SetK8sWatchPending(n int)       { g.last.Store(int64(n)) }
+
+func unscheduledPod(name, rv string, created time.Time) *corev1.Pod {
+	p := pod(name, rv, created, 0)
+	p.Spec.NodeName = ""
+	p.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+			Reason: "Unschedulable", LastTransitionTime: metav1.NewTime(created)}},
+	}
+	return p
+}
+
+func TestAwaitingSchedule(t *testing.T) {
+	now := time.Now()
+	scheduled := unscheduledPod("a", "1", now)
+	scheduled.Status.Conditions[0].Status = corev1.ConditionTrue
+	bound := unscheduledPod("b", "1", now)
+	bound.Spec.NodeName = "node-a"
+	running := unscheduledPod("c", "1", now)
+	running.Status.Phase = corev1.PodRunning
+	deleting := unscheduledPod("d", "1", now)
+	deleting.DeletionTimestamp = &metav1.Time{Time: now}
+	noCondition := unscheduledPod("e", "1", now)
+	noCondition.Status.Conditions = nil
+	gated := unscheduledPod("f", "1", now)
+	gated.Status.Conditions[0].Reason = "SchedulingGated"
+	young := unscheduledPod("g", "1", now.Add(time.Minute))
+
+	if !awaitingSchedule(unscheduledPod("p", "1", now), now) {
+		t.Error("a Pending pod with PodScheduled=False is awaiting a node")
+	}
+	for name, p := range map[string]*corev1.Pod{"scheduled": scheduled, "bound": bound, "running": running,
+		"deleting": deleting, "no condition yet": noCondition, "gated": gated, "younger than the cutoff": young} {
+		if awaitingSchedule(p, now) {
+			t.Errorf("%s pod must not be re-checked", name)
+		}
+	}
+}
+
+// End to end on a fake clientset: a pod that went unschedulable before the
+// watcher started, and never changes again, still reaches the sink as an
+// update once the re-check runs; a healthy pod does not.
+func TestWatcher_RechecksUnscheduledPods(t *testing.T) {
+	start := time.Now()
+	cs := fake.NewSimpleClientset(
+		unscheduledPod("stuck", "1", start.Add(-time.Hour)),
+		pod("web-0", "1", start.Add(-time.Hour), 0),
+	)
+	f := informers.NewSharedInformerFactory(cs, 0)
+	sink := &recordingSink{}
+	m := &countingMetrics{}
+	w := New(Config{StartTime: start, Workers: 1, RecheckInterval: 20 * time.Millisecond}, sink, updatesOnly, m, nil)
+	w.RegisterShared(f)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+
+	waitFor(t, func() bool { return len(sink.snapshot()) >= 1 })
+	for _, c := range sink.snapshot() {
+		md := c.data["obj"].(map[string]any)["metadata"].(map[string]any)
+		if c.operation != "update" || c.kind != "Pod" || md["name"] != "stuck" {
+			t.Errorf("re-check sent %s %s %v; want updates for the stuck pod only", c.operation, c.kind, md["name"])
+		}
+		if c.data["oldObj"] == nil {
+			t.Error("a re-check update carries the cached pod as oldObj too")
+		}
+	}
+	if m.get("pod/"+OutcomeRecheck) == 0 {
+		t.Error("re-checked pods should be counted")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWatcher_RecheckOff(t *testing.T) {
+	cs := fake.NewSimpleClientset(unscheduledPod("stuck", "1", time.Now().Add(-time.Hour)))
+	f := informers.NewSharedInformerFactory(cs, 0)
+	sink := &recordingSink{}
+	w := New(Config{StartTime: time.Now(), RecheckInterval: -1}, sink, updatesOnly, nil, nil)
+	w.RegisterShared(f)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	waitFor(t, func() bool { return f.Core().V1().Pods().Informer().HasSynced() })
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+	if n := len(sink.snapshot()); n != 0 {
+		t.Errorf("changes = %d; a negative RecheckInterval turns the re-check off", n)
+	}
+}

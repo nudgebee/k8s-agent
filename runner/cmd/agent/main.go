@@ -1273,6 +1273,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				StartTime:  processStart,
 				Namespace:  cfg.K8sWatchNamespace,
 				Kinds:      kindSet(cfg.K8sWatchKinds),
+				// Re-check unschedulable Pods once pod_unschedulable could fire.
+				RecheckMinAge: triggers.PodUnschedulableMinDuration,
 				Skip: func(kind, namespace, name string) bool {
 					return kind == "ConfigMap" && triggers.ConfigMapIgnored(namespace, name)
 				},

@@ -192,6 +192,7 @@ runner:
   #   triggerRateLimits: "pod_crash_loop=5m,pod_oom_killed=30m"
   #
   # Matcher names: pod_crash_loop, pod_oom_killed, image_pull_backoff,
+  # pod_container_config_error,
   # job_failure, pod_unschedulable, node_not_ready, node_unschedulable,
   # node_pressure, service_no_endpoints, babysitter_configmap, and
   # babysitter_<kind> (deployment, daemonset, statefulset, ingress, rollout).
