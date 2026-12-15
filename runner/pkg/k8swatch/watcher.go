@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -56,6 +57,9 @@ const (
 	OutcomeOutOfScope   = "dropped_out_of_scope" // outside Config.Namespace
 	OutcomeSkipped      = "dropped_skipped"      // Config.Skip: a change every matcher discards
 	OutcomeEncodeFailed = "encode_failed"
+	// A Pod the scheduler could not place, matched again by the re-check (see
+	// Config.RecheckInterval). Counted here and again under its queue outcome.
+	OutcomeRecheck = "recheck"
 )
 
 // Config sizes the watcher.
@@ -85,6 +89,19 @@ type Config struct {
 	// SyncWarnAfter is how long a kind may take to sync before a warning
 	// names it. Default 2 minutes.
 	SyncWarnAfter time.Duration
+	// RecheckInterval is how often Pods the scheduler could not place are
+	// matched again, as an update with the cached object on both sides.
+	// pod_unschedulable fires only once a Pod has been unschedulable for a
+	// while, but such a Pod stops changing after the scheduler's first
+	// failed attempt, and this handler gets no resyncs, so without the
+	// re-check that matcher never runs after the wait. Default 30s;
+	// negative turns it off.
+	RecheckInterval time.Duration
+	// RecheckMinAge skips Pods that have been unschedulable for less than
+	// this, so a backlog of Pods waiting on a scale-up is not encoded and
+	// matched on every pass before any of them could fire. Set it to the
+	// matcher's wait. Zero re-checks every unschedulable Pod.
+	RecheckMinAge time.Duration
 }
 
 // Handles reports whether any matcher reads changes of this kind and
@@ -105,6 +122,7 @@ type Watcher struct {
 
 	synced     []syncedKind
 	startFuncs []func(stop <-chan struct{})
+	pods       *source // the Pod source, for the re-check; nil when Pods are not watched
 
 	shedSince atomic.Int64
 	shedWarn  atomic.Int64
@@ -120,6 +138,9 @@ func New(cfg Config, sink Sink, handles Handles, metrics Metrics, logger *slog.L
 	}
 	if cfg.SyncWarnAfter <= 0 {
 		cfg.SyncWarnAfter = 2 * time.Minute
+	}
+	if cfg.RecheckInterval == 0 {
+		cfg.RecheckInterval = 30 * time.Second
 	}
 	if cfg.StartTime.IsZero() {
 		cfg.StartTime = time.Now()
@@ -264,6 +285,9 @@ func (w *Watcher) registerSource(d sourceDef) {
 		return
 	}
 	w.synced = append(w.synced, syncedKind{s.kind, s.informer.HasSynced})
+	if s.kind == "Pod" {
+		w.pods = &s
+	}
 }
 
 func (w *Watcher) onAdd(s source, obj any) {
@@ -423,6 +447,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 	for _, k := range w.synced {
 		go w.reportSync(ctx, k)
 	}
+	if w.pods != nil && w.cfg.RecheckInterval > 0 {
+		go w.recheckUnscheduledPods(ctx, *w.pods)
+	}
 
 	var wg sync.WaitGroup
 	for range w.cfg.Workers {
@@ -456,6 +483,55 @@ func (w *Watcher) reportSync(ctx context.Context, k syncedKind) {
 	if cache.WaitForCacheSync(ctx.Done(), k.synced) {
 		w.logger.Info("k8s watch: cache synced", "kind", k.kind)
 	}
+}
+
+// recheckUnscheduledPods queues, every RecheckInterval, each cached Pod the
+// scheduler could not place, so a matcher that waits for it to stay
+// unschedulable sees it again once the wait is over. The matcher's rate limit
+// keeps a Pod that stays Pending from firing on every pass.
+func (w *Watcher) recheckUnscheduledPods(ctx context.Context, s source) {
+	t := time.NewTicker(w.cfg.RecheckInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !s.informer.HasSynced() {
+			continue
+		}
+		w.recheckPass(s)
+	}
+}
+
+func (w *Watcher) recheckPass(s source) {
+	cutoff := time.Now().Add(-w.cfg.RecheckMinAge)
+	for _, obj := range s.informer.GetStore().List() {
+		p, ok := obj.(*corev1.Pod)
+		if !ok || !awaitingSchedule(p, cutoff) {
+			continue
+		}
+		w.count(s.kind, OutcomeRecheck)
+		w.enqueue(s, "update", p, p)
+	}
+}
+
+// awaitingSchedule reports a Pod that is Pending on no node with its
+// PodScheduled condition False since before cutoff: the scheduler tried and
+// found no node. A Pod held back by scheduling gates (reason SchedulingGated)
+// waits on purpose and is not re-checked.
+func awaitingSchedule(p *corev1.Pod, cutoff time.Time) bool {
+	if p.Status.Phase != corev1.PodPending || p.Spec.NodeName != "" || p.DeletionTimestamp != nil {
+		return false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodScheduled {
+			return c.Status == corev1.ConditionFalse && c.Reason != "SchedulingGated" &&
+				!c.LastTransitionTime.After(cutoff)
+		}
+	}
+	return false
 }
 
 func (w *Watcher) processNext() bool {

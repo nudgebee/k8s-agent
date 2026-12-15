@@ -21,6 +21,7 @@ func Builtins() []MatcherSpec {
 		podCrashLoopMatcher(),
 		podOOMKilledMatcher(),
 		imagePullBackoffMatcher(),
+		podContainerConfigErrorMatcher(),
 		jobFailureMatcher(),
 		nodeNotReadyMatcher(),
 		nodeUnschedulableMatcher(),
@@ -497,6 +498,86 @@ func imagePullBackoffEnrichBlocks(obj, _ map[string]any, ec EnrichContext) []Evi
 	return blocks
 }
 
+// ------- Pod CreateContainerConfigError -------
+
+// podContainerConfigErrorMatcher fires when any container is waiting with
+// reason CreateContainerConfigError: the kubelet could not build the
+// container's configuration, most often because a ConfigMap or Secret (or a
+// key in one) that the pod reads through env or envFrom does not exist. It
+// also covers a runAsNonRoot check the image fails. A missing ConfigMap or
+// Secret mounted as a volume shows up as FailedMount instead and is not
+// matched here.
+//
+// Fires on the first update that shows the reason, like image_pull_backoff:
+// the kubelet writes it once and then retries without changing the Pod. The
+// fingerprint is the workload, so every replica of one bad rollout is one
+// Finding.
+func podContainerConfigErrorMatcher() MatcherSpec {
+	return MatcherSpec{
+		Name:           "pod_container_config_error",
+		Kind:           "Pod",
+		Operations:     []string{"update"},
+		AggregationKey: "pod_container_config_error",
+		Priority:       "MEDIUM",
+		FindingType:    "issue",
+		RateLimit:      10 * time.Minute,
+		Predicate: func(obj, _ map[string]any) bool {
+			return len(containersInConfigError(obj)) > 0
+		},
+		FingerprintFn: func(obj map[string]any) string {
+			name := metaName(obj)
+			if owner := ResolveOwner(obj); owner.Name != "" {
+				name = owner.Name
+				if owner.Kind == "job" {
+					name = JobFamily(name)
+				}
+			}
+			return fp("pod_container_config_error", metaNS(obj), name)
+		},
+		EnrichBlocks: containerConfigErrorEnrichBlocks,
+	}
+}
+
+// containerConfigError is one container waiting on CreateContainerConfigError.
+type containerConfigError struct {
+	name    string
+	message string // the kubelet's, e.g. `configmap "app-config" not found`
+}
+
+// containersInConfigError returns, in status order, the containers waiting
+// with reason CreateContainerConfigError and the kubelet's message for each.
+func containersInConfigError(obj map[string]any) []containerConfigError {
+	var out []containerConfigError
+	if obj == nil {
+		return out
+	}
+	for _, cs := range podContainerStatuses(obj) {
+		st, _ := cs["state"].(map[string]any)
+		w, _ := st["waiting"].(map[string]any)
+		if reason, _ := w["reason"].(string); reason != "CreateContainerConfigError" {
+			continue
+		}
+		name, _ := cs["name"].(string)
+		msg, _ := w["message"].(string)
+		out = append(out, containerConfigError{name: name, message: msg})
+	}
+	return out
+}
+
+// containerConfigErrorEnrichBlocks attaches, per failing container, a header
+// naming it and the kubelet's message (e.g. `configmap "app-config" not
+// found`), which names what is missing.
+func containerConfigErrorEnrichBlocks(obj, _ map[string]any, _ EnrichContext) []EvidenceBlock {
+	var blocks []EvidenceBlock
+	for _, c := range containersInConfigError(obj) {
+		blocks = append(blocks, headerBlock(fmt.Sprintf("CreateContainerConfigError in container %s", c.name)))
+		if c.message != "" {
+			blocks = append(blocks, markdownBlock(fmt.Sprintf("*Reason:* %s", c.message)))
+		}
+	}
+	return blocks
+}
+
 // headerBlock builds the structured-data shape for HeaderBlock.
 // additional_info is nil — only set for callback/list blocks.
 func headerBlock(text string) EvidenceBlock {
@@ -716,14 +797,18 @@ func nodePressureMatcher() MatcherSpec {
 	}
 }
 
-// podUnschedulableMinDuration is how long a Pod must stay unschedulable
-// before it's worth a Finding. A few minutes of PodScheduled=False is normal
-// while cluster-autoscaler / Karpenter provisions a node, so we wait past it.
-const podUnschedulableMinDuration = 10 * time.Minute
+// PodUnschedulableMinDuration is how long a Pod must stay unschedulable
+// before it's worth a Finding. A minute or two of PodScheduled=False is
+// normal while cluster-autoscaler / Karpenter provisions a node, so we wait
+// past most scale-ups; a slow node boot can still raise a Finding. A Pod
+// stuck Pending stops changing after the scheduler's first attempt, so the
+// predicate is re-run on it by the k8s watch's re-check (pkg/k8swatch,
+// Config.RecheckInterval), not by a change to the Pod.
+const PodUnschedulableMinDuration = 3 * time.Minute
 
 // podUnschedulableMatcher fires when a Pod's PodScheduled condition has been
 // False (no node fits — insufficient resources, affinity, taints) for at
-// least podUnschedulableMinDuration. Pods that are scheduled but slow to
+// least PodUnschedulableMinDuration. Pods that are scheduled but slow to
 // start (image pull, init, PVC) have PodScheduled=True and are handled by
 // other matchers, so they're excluded here.
 func podUnschedulableMatcher() MatcherSpec {
@@ -744,7 +829,7 @@ func podUnschedulableMatcher() MatcherSpec {
 			if !parsed {
 				return false
 			}
-			return since >= podUnschedulableMinDuration
+			return since >= PodUnschedulableMinDuration
 		},
 		FingerprintFn: func(obj map[string]any) string {
 			name := metaName(obj)
@@ -1154,13 +1239,18 @@ func nodeUnschedulableSince(obj map[string]any) string {
 }
 
 // podScheduledFalse reports whether the Pod's PodScheduled condition is False
-// (the scheduler can't place it) and returns its lastTransitionTime.
+// (the scheduler can't place it) and returns its lastTransitionTime. A Pod
+// held back on purpose by spec.schedulingGates (Kueue, JobSet) is False with
+// reason SchedulingGated; the scheduler has not tried it, so it is not counted.
 func podScheduledFalse(obj map[string]any) (bool, string) {
 	st, _ := obj["status"].(map[string]any)
 	conds, _ := st["conditions"].([]any)
 	for _, c := range conds {
 		cm, _ := c.(map[string]any)
 		if t, _ := cm["type"].(string); t == "PodScheduled" {
+			if reason, _ := cm["reason"].(string); reason == "SchedulingGated" {
+				return false, ""
+			}
 			if s, _ := cm["status"].(string); s == "False" {
 				ts, _ := cm["lastTransitionTime"].(string)
 				return true, ts

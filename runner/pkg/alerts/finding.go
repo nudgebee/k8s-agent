@@ -249,6 +249,8 @@ func (m MatchedTrigger) Title() string {
 		return fmt.Sprintf("Pod %s/%s was OOMKilled", m.SubjectNamespace, m.SubjectName)
 	case "image_pull_backoff_reporter":
 		return fmt.Sprintf("Pod %s/%s has ImagePullBackOff", m.SubjectNamespace, m.SubjectName)
+	case "pod_container_config_error":
+		return fmt.Sprintf("Pod %s/%s has CreateContainerConfigError", m.SubjectNamespace, m.SubjectName)
 	case "job_failure":
 		return fmt.Sprintf("Job %s/%s failed", m.SubjectNamespace, m.SubjectName)
 	case "node_not_ready":
@@ -334,6 +336,8 @@ func (m MatchedTrigger) Description() string {
 		return "A container in the pod was killed for exceeding its memory limit (OOMKilled)."
 	case "image_pull_backoff_reporter":
 		return "The pod cannot pull its container image; the image reference and pull error are attached in evidence."
+	case "pod_container_config_error":
+		return "A container cannot be created because its configuration is invalid, most often a ConfigMap or Secret (or a key in one) it reads that does not exist; the kubelet's message is attached in evidence."
 	case "job_failure":
 		return "The job exceeded its failure policy and was marked failed; pod status is attached in evidence."
 	case "node_not_ready":
