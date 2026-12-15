@@ -447,6 +447,18 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     {{- end }}
     {{- end }}
     {{- end }}
+    {{- /*
+    No Prometheus evaluates the ClickHouse disk rules: the runner reads the bundled
+    ClickHouse's system.disks and raises them itself. Not when an operator points
+    CLICKHOUSE_HOST elsewhere, whose disk is not this chart's to watch, nor when
+    clickhouse.metrics.prometheusRule.enabled=false turns the alerts off.
+    */}}
+    {{- if and .Values.clickhouse.enabled .Values.clickhouse.metrics.prometheusRule.enabled (not (include "nudgebee-agent.clickhouse.prometheusRule" .)) (not (has "CLICKHOUSE_HOST" $envVarNames)) (not (has "CLICKHOUSE_DISK_ALERTS_ENABLED" $envVarNames)) }}
+    - name: CLICKHOUSE_DISK_ALERTS_ENABLED
+      value: "true"
+    - name: CLICKHOUSE_STATEFULSET
+      value: {{ printf "%s-shard0" (include "nudgebee-agent.clickhouse.servicename" .) | quote }}
+    {{- end }}
     {{- /* Reported as clickhouseLogsCollected; set only by the switch. */}}
     {{- if eq $logsCollection "node-agent" }}
     - name: CLICKHOUSE_LOGS_COLLECTED
@@ -671,6 +683,20 @@ had, so turning the chart upgrade on installs exactly what it did before.
 */}}
 {{- define "nudgebee-agent.clickhouse.installed" -}}
 {{- if index (default (dict) (index .Values "opentelemetry-collector")) "enabled" -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when templates/clickhouse-prometheusrule.yaml renders the ClickHouse alert
+rules, ClickHouseDiskFilling and ClickHouseDiskAlmostFull among them. Where it
+does not (no Prometheus: enablePrometheusStack=false and no PrometheusRule CRD),
+the runner raises the two disk alerts itself (CLICKHOUSE_DISK_ALERTS_ENABLED),
+so a cluster gets them once either way.
+*/}}
+{{- define "nudgebee-agent.clickhouse.prometheusRule" -}}
+{{- $ch := .Values.clickhouse -}}
+{{- $otel := index (default (dict) (index .Values "opentelemetry-collector")) "enabled" -}}
+{{- $scraped := or (and .Values.enableServiceMonitors $ch.nudgebeeServiceMonitor.enabled) $ch.metrics.serviceMonitor.enabled -}}
+{{- if and $ch.enabled $otel $ch.metrics.enabled $scraped $ch.metrics.prometheusRule.enabled $ch.metrics.prometheusRule.rules (or .Values.enablePrometheusStack (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule")) -}}true{{- end -}}
 {{- end -}}
 
 {{/*

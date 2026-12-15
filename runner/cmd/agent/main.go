@@ -41,6 +41,7 @@ import (
 	"github.com/nudgebee/nudgebee-agent/pkg/alerts"
 	"github.com/nudgebee/nudgebee-agent/pkg/auth"
 	chclient "github.com/nudgebee/nudgebee-agent/pkg/clickhouse"
+	"github.com/nudgebee/nudgebee-agent/pkg/clickhousedisk"
 	"github.com/nudgebee/nudgebee-agent/pkg/config"
 	"github.com/nudgebee/nudgebee-agent/pkg/control"
 	"github.com/nudgebee/nudgebee-agent/pkg/discovery"
@@ -269,7 +270,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		}
 	}
 	if cfg.LokiURL == "" {
-		if u := disc.FindFirst(ctx, svcdiscover.LokiSelectors); u != "" {
+		if !cfg.LokiDiscoveryEnabled {
+			logger.Info("loki discovery disabled (LOKI_DISCOVERY_ENABLED=false); only LOKI_URL is used")
+		} else if u := disc.FindFirst(ctx, svcdiscover.LokiSelectors); u != "" {
 			cfg.LokiURL = u
 			logger.Info("loki auto-discovered", "url", redact.URL(u))
 		}
@@ -1290,6 +1293,28 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				}
 				return nil
 			})
+		}
+		// Without a Prometheus nothing evaluates the chart's ClickHouseDisk rules;
+		// the chart then has the runner raise them (pkg/clickhousedisk).
+		if cfg.ClickHouseDiskAlertsEnabled {
+			if ch == nil {
+				logger.Warn("clickhouse disk alerts enabled but ClickHouse is not configured; not checking the disk")
+			} else {
+				chk := &clickhousedisk.Checker{
+					CH:          ch,
+					Namespace:   installNamespace(cfg),
+					StatefulSet: cfg.ClickHouseStatefulSet,
+					Send: func(body []byte, now time.Time) {
+						fwd.ForwardRuleAlerts("clickhouse_disk", body, now)
+					},
+					Logger: logger,
+				}
+				g.Go(func() error {
+					logger.Info("checking the ClickHouse disk", "interval", clickhousedisk.DefaultInterval)
+					chk.Run(gctx)
+					return nil
+				})
+			}
 		}
 		mux := http.NewServeMux()
 		mux.Handle("/", fwd.Mux())

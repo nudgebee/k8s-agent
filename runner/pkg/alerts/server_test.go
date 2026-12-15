@@ -480,3 +480,44 @@ func TestForwarder_ForwardShedWhenPoolSaturated(t *testing.T) {
 		t.Errorf("ForwardShed() = %d; want 1", got)
 	}
 }
+
+// The runner's own rule alerts (the ClickHouse disk check) go out through the
+// vmalert path: a Finding per alert, on the ClickHouse StatefulSet, with the
+// alert's severity as its priority.
+func TestForwarder_ForwardRuleAlerts(t *testing.T) {
+	gotBody := make(chan []byte, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotBody <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	f := NewForwarder(backend.URL, "test-secret", "acc-uuid", "cluster-x", slog.Default())
+
+	now := time.Date(2026, 12, 15, 13, 20, 0, 0, time.UTC)
+	f.ForwardRuleAlerts("clickhouse_disk", []byte(`[{
+		"startsAt":"2026-12-15T13:15:00Z",
+		"endsAt":"2026-12-15T13:24:00Z",
+		"labels":{"alertname":"ClickHouseDiskAlmostFull","severity":"critical","namespace":"nudgebee-agent","statefulset":"nudgebee-agent-clickhouse-shard0","disk":"default"},
+		"annotations":{"summary":"ClickHouse disk default is over 90% full","description":"ClickHouse stops accepting logs, traces and metrics at 95%."}
+	}]`), now)
+
+	var env FindingEnvelope
+	select {
+	case b := <-gotBody:
+		if err := json.Unmarshal(b, &env); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("ForwardRuleAlerts returned before sending")
+	}
+	fd := env.Finding
+	if fd.Title != "ClickHouse disk default is over 90% full" || fd.Priority != "HIGH" ||
+		fd.SubjectType != "statefulset" || fd.SubjectName != "nudgebee-agent-clickhouse-shard0" ||
+		fd.SubjectNamespace != "nudgebee-agent" || fd.AggregationKey != "ClickHouseDiskAlmostFull" {
+		t.Errorf("finding = %+v", fd)
+	}
+	if f.Dropped() != 0 {
+		t.Errorf("dropped = %d", f.Dropped())
+	}
+}

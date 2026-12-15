@@ -96,6 +96,7 @@ func TestFromEnv_ReadsAllFields(t *testing.T) {
 		ServiceMapInventory: "prometheus",
 
 		PrometheusDiscoveryEnabled: true,
+		LokiDiscoveryEnabled:       true,
 
 		// The logs check falls back to otel_logs in that database.
 		ClickHouseLogsDatabase: "default",
@@ -429,6 +430,30 @@ func TestFromEnv_PrometheusDiscoveryEnabled(t *testing.T) {
 			}
 			if c.PrometheusDiscoveryEnabled != tc.want {
 				t.Errorf("PrometheusDiscoveryEnabled = %v; want %v", c.PrometheusDiscoveryEnabled, tc.want)
+			}
+		})
+	}
+}
+
+func TestFromEnv_LokiDiscoveryEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		want      bool
+	}{
+		{"unset keeps discovery on", "", true},
+		{"false turns it off", "false", false},
+		{"true keeps it on", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
+			t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
+			t.Setenv("LOKI_DISCOVERY_ENABLED", tc.env)
+			c, err := FromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.LokiDiscoveryEnabled != tc.want {
+				t.Errorf("LokiDiscoveryEnabled = %v; want %v", c.LokiDiscoveryEnabled, tc.want)
 			}
 		})
 	}

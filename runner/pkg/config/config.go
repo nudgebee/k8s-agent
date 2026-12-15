@@ -53,6 +53,12 @@ type Config struct {
 	// even in a cluster that runs a Prometheus of its own.
 	PrometheusDiscoveryEnabled bool
 
+	// LokiDiscoveryEnabled false stops the runner looking for a Loki Service
+	// in the cluster at startup, so only LOKI_URL is used. A cluster that ships
+	// its logs to its own ClickHouse (logs.collection=node-agent) and runs a
+	// Loki it does not want offered sets it.
+	LokiDiscoveryEnabled bool
+
 	// Prometheus managed-provider auth (mirrors the legacy prometrix configs).
 	// Coralogix uses a `token` header; AWS signs each request with SigV4;
 	// Azure mints a Bearer token via managed identity or client-secret.
@@ -349,6 +355,14 @@ type Config struct {
 	// only (CLICKHOUSE_LOGS_COLLECTED), and reported as clickhouseLogsCollected.
 	ClickHouseLogsCollected bool
 
+	// ClickHouseDiskAlertsEnabled makes the runner read the bundled ClickHouse's
+	// system.disks and raise ClickHouseDiskFilling / ClickHouseDiskAlmostFull
+	// itself (pkg/clickhousedisk). The chart sets it only where its
+	// PrometheusRule with those alerts is not rendered, so they never come twice.
+	// ClickHouseStatefulSet names that ClickHouse in the alerts.
+	ClickHouseDiskAlertsEnabled bool
+	ClickHouseStatefulSet       string
+
 	// ClickHouseReaderUser is a read-only ClickHouse user with query limits, which
 	// the chart creates in the bundled ClickHouse with the admin's password.
 	// query_data uses it; schema changes and the logs table check keep
@@ -381,6 +395,7 @@ func FromEnv() (*Config, error) {
 		LokiPassword:            os.Getenv("LOKI_PASSWORD"),
 
 		PrometheusDiscoveryEnabled: envBool("PROMETHEUS_DISCOVERY_ENABLED", true),
+		LokiDiscoveryEnabled:       envBool("LOKI_DISCOVERY_ENABLED", true),
 
 		// Prometheus managed-provider auth. Defaults mirror the legacy
 		// prometrix env handling (utils.py): AWS service defaults to "aps",
@@ -508,6 +523,9 @@ func FromEnv() (*Config, error) {
 		ClickHouseLogsTable:        cmp(os.Getenv("CLICKHOUSE_LOGS_TABLE"), "otel_logs"),
 		ClickHouseLogsCollected:    envBool("CLICKHOUSE_LOGS_COLLECTED", false),
 		ClickHouseReaderUser:       os.Getenv("CLICKHOUSE_READER_USER"),
+
+		ClickHouseDiskAlertsEnabled: envBool("CLICKHOUSE_DISK_ALERTS_ENABLED", false),
+		ClickHouseStatefulSet:       os.Getenv("CLICKHOUSE_STATEFULSET"),
 	}
 	c.ClickHouseLogsDatabase = cmp(os.Getenv("CLICKHOUSE_LOGS_DATABASE"), c.ClickHouseDB)
 	c.ClickHouseReaderMaxConcurrentQueries = envInt("CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES", 0)
