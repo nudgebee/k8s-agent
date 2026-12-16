@@ -240,3 +240,39 @@ func TestForwarder_VMAlertResolved(t *testing.T) {
 		t.Fatal("nothing forwarded")
 	}
 }
+
+// ForwardRuleAlertsInBackground returns before the collector answers, and the
+// alert still reaches it.
+func TestForwardRuleAlertsInBackground(t *testing.T) {
+	release := make(chan struct{})
+	got := make(chan struct{}, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		got <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	defer close(release)
+
+	f := NewForwarder(backend.URL, "s", "acc-uuid", "cluster-x", slog.Default())
+	now := time.Now().UTC()
+	body := []byte(`[{"labels":{"alertname":"VMAlertUnreachable","namespace":"nb"},"startsAt":"` +
+		now.Format(time.RFC3339) + `","endsAt":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}]`)
+
+	done := make(chan struct{})
+	go func() {
+		f.ForwardRuleAlertsInBackground("vmalert_health", body, now)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waited for the collector")
+	}
+	release <- struct{}{}
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing forwarded")
+	}
+}
