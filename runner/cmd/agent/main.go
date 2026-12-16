@@ -1321,8 +1321,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// broken rule looks like a quiet cluster.
 		if cfg.VMAlertURL != "" {
 			vmHealth := &vmalerthealth.Watcher{
-				URL:       cfg.VMAlertURL,
-				Send:      fwd.ForwardAlertManager,
+				URL: cfg.VMAlertURL,
+				// vmalert's path, so its episodes give each event one ID.
+				Send: func(body []byte, now time.Time) {
+					fwd.ForwardRuleAlerts("vmalert_health", body, now)
+				},
 				Namespace: installNamespace(cfg),
 				Name:      vmalertName(cfg.VMAlertURL),
 				Logger:    logger.With("component", "vmalert_health"),
