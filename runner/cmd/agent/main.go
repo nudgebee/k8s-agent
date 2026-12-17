@@ -76,6 +76,7 @@ import (
 	"github.com/nudgebee/nudgebee-agent/pkg/telemetry"
 	"github.com/nudgebee/nudgebee-agent/pkg/triggers"
 	"github.com/nudgebee/nudgebee-agent/pkg/version"
+	"github.com/nudgebee/nudgebee-agent/pkg/vmalerthealth"
 )
 
 // triggerAdapter bridges pkg/triggers.Engine to alerts.TriggerEngine
@@ -1316,6 +1317,21 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				})
 			}
 		}
+		// Raises an event when vmalert stops evaluating rules; without it a
+		// broken rule looks like a quiet cluster.
+		if cfg.VMAlertURL != "" {
+			vmHealth := &vmalerthealth.Watcher{
+				URL:       cfg.VMAlertURL,
+				Send:      fwd.ForwardAlertManager,
+				Namespace: installNamespace(cfg),
+				Name:      vmalertName(cfg.VMAlertURL),
+				Logger:    logger.With("component", "vmalert_health"),
+			}
+			g.Go(func() error {
+				vmHealth.Run(gctx, time.Minute)
+				return nil
+			})
+		}
 		mux := http.NewServeMux()
 		mux.Handle("/", fwd.Mux())
 		mux.Handle("/metrics", mreg.Handler())
@@ -2119,6 +2135,17 @@ func handleHealth(_ map[string]any) (any, error) {
 		"go":         runtime.Version(),
 		"goroutines": runtime.NumGoroutine(),
 	}, nil
+}
+
+// vmalertName is the vmalert Service, and so Deployment, name: the first
+// label of the URL's host (http://<name>.<namespace>.svc:8880).
+func vmalertName(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "vmalert"
+	}
+	name, _, _ := strings.Cut(u.Hostname(), ".")
+	return name
 }
 
 // installNamespace is the release namespace the agent runs in.
