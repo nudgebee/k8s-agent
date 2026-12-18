@@ -12,6 +12,49 @@ entries:
       charts.openshift.io/provider: NudgeBee
       charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
     apiVersion: v2
+    appVersion: 0.1.35-rc-2
+    created: "2026-12-18T06:43:37.9771662Z"
+    dependencies:
+    - condition: opentelemetry-collector.enabled
+      name: opentelemetry-collector
+      repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+      version: 0.171.1
+    description: NudgeBee Kubernetes agent — connects your cluster to the NudgeBee
+      backend for observability, cost, and incident automation.
+    digest: 9b83e64ca08e89c052c8192d7d9eec0d1fd2fcbb29bd95e1e2db60e15161a550
+    home: https://github.com/nudgebee/k8s-agent
+    icon: https://docs.nudgebee.com/img/logo.svg
+    keywords:
+    - kubernetes
+    - observability
+    - opentelemetry
+    - monitoring
+    - clickhouse
+    - kubewatch
+    - sre
+    kubeVersion: '>=1.24.0-0'
+    maintainers:
+    - email: support@nudgebee.com
+      name: NudgeBee
+      url: https://nudgebee.com
+    name: nudgebee-agent
+    sources:
+    - https://github.com/nudgebee/k8s-agent
+    type: application
+    urls:
+    - https://github.com/nudgebee/k8s-agent/releases/download/nudgebee-agent-0.1.35-rc-2/nudgebee-agent-0.1.35-rc-2.tgz
+    version: 0.1.35-rc-2
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/links: |
+        - name: Documentation
+          url: https://docs.nudgebee.com/docs/installation/agent/installation/
+        - name: Source
+          url: https://github.com/nudgebee/k8s-agent
+      charts.openshift.io/name: NudgeBee Agent
+      charts.openshift.io/provider: NudgeBee
+      charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
+    apiVersion: v2
     appVersion: 0.1.35-rc-1
     created: "2026-12-15T19:03:26.607211158Z"
     dependencies:
@@ -7997,4 +8040,4 @@ entries:
     urls:
     - https://nudgebee.github.io/k8s-agent/nudgebee-agent-0.0.0.tgz
     version: 0.0.0
-generated: "2026-12-15T19:03:26.607761167Z"
+generated: "2026-12-18T06:43:37.978323829Z"
