@@ -104,6 +104,19 @@ func TestClickhouseProxyLabelValuesFromSQL(t *testing.T) {
 	}
 }
 
+// A configured cap replaces the default in the label-values SQL, as in PromQL.
+func TestClickhouseProxyLabelValuesMaxMemory(t *testing.T) {
+	p, f := newTestCHProxy(t, true)
+	p.labels.maxMemory = 2_000_000_000
+	resp := p.handle(context.Background(), &dispatch.GrafanaRequest{Method: "GET", URL: "/api/v1/label/__name__/values"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, decodeBody(t, resp))
+	}
+	if len(f.sql) != 1 || !strings.Contains(f.sql[0], "max_memory_usage = 2000000000") {
+		t.Errorf("sql = %q; want max_memory_usage = 2000000000", f.sql)
+	}
+}
+
 func TestClickhouseProxyLabelValuesPOSTForm(t *testing.T) {
 	p, f := newTestCHProxy(t, true)
 	form := url.Values{"match[]": {`kube_pod_info`}}.Encode()
