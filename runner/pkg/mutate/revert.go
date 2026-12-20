@@ -10,6 +10,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // revert.go implements `revert_workload`: undo a recorded configuration
@@ -76,6 +77,17 @@ func (m *Mutator) RevertWorkload(ctx context.Context, kind, namespace, name stri
 				return nil, fmt.Errorf("mutate: revert %s/%s: %w", canonical, name, err)
 			}
 		}
+		// The client takes the object to update from the body, so pin it to the
+		// workload that was asked for, as ReplaceWorkload does.
+		live.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   entry.gvr.Group,
+			Version: entry.gvr.Version,
+			Kind:    entry.expectedKind,
+		})
+		live.SetName(name)
+		if entry.namespaced {
+			live.SetNamespace(namespace)
+		}
 
 		if entry.namespaced {
 			updated, err = ri.Namespace(namespace).Update(ctx, live, metav1.UpdateOptions{})
@@ -122,6 +134,9 @@ func applyRevert(root map[string]any, e RevertEntry) error {
 	if len(steps) == 0 {
 		return fmt.Errorf("path %q is empty", e.Path)
 	}
+	if isIdentityPath(steps) {
+		return fmt.Errorf("path %q: a revert cannot change which object this is", e.Path)
+	}
 	last := steps[len(steps)-1]
 
 	// Intermediate containers are created only when we are writing a value:
@@ -162,6 +177,34 @@ func applyRevert(root map[string]any, e RevertEntry) error {
 	}
 	obj[last.key] = normalizeJSONValue(e.Old)
 	return nil
+}
+
+// identityMetadataFields are the metadata fields that say which object, and
+// which version of it, an update is for.
+var identityMetadataFields = map[string]struct{}{
+	"name":            {},
+	"namespace":       {},
+	"uid":             {},
+	"resourceVersion": {},
+}
+
+// isIdentityPath reports whether steps address a field that identifies the
+// object: kind, apiVersion, an identityMetadataFields entry, or metadata as a
+// whole, which holds them. It takes parsed steps, not the path text, so every
+// spelling tokenizePath accepts is covered. The same names deeper in the object
+// (a pod template's metadata.name, a container's name) are ordinary fields.
+func isIdentityPath(steps []pathStep) bool {
+	switch steps[0].key {
+	case "kind", "apiVersion":
+		return true
+	case "metadata":
+		if len(steps) == 1 {
+			return true
+		}
+		_, ok := identityMetadataFields[steps[1].key]
+		return ok
+	}
+	return false
 }
 
 // pathStep is one accessor in a field path: a map key or an array index.
