@@ -3,8 +3,8 @@
 // file or a vmalert that cannot be reached looks the same as a quiet cluster:
 // no alerts.
 //
-// Every poll reads vmalert's /api/v1/rules and /metrics and raises, through the
-// runner's Alertmanager intake, one event per problem:
+// Every poll reads vmalert's /api/v1/rules and /metrics and raises one event
+// per problem:
 //
 //   - VMAlertUnreachable: vmalert has not answered for 5 minutes.
 //   - VMAlertRulesReloadFailed: vmalert refused the rule files on its last
@@ -13,34 +13,32 @@
 //     10 minutes. One event for all of them, so ClickHouse going down raises
 //     one event and not one per rule.
 //
-// Each event resolves when its problem clears. State is kept in memory, so:
+// The alerts go out in vmalert's own Alertmanager v2 shape, on the path
+// vmalert's alerts take (alerts.Forwarder.ForwardRuleAlerts), so the runner's
+// vmalert episodes give each event one finding ID from firing to resolve. As
+// vmalert does, a firing alert is sent on every poll with endsAt a few polls
+// ahead, and a resolve, endsAt now, on resolveRepeats polls, so a lost send is
+// repaired by the next one. A problem that comes back while its resolve is
+// being repeated fires after the last repeat, up to resolveRepeats polls late.
 //
-//   - The first poll resolves all three events, ending a second before it,
-//     so an event a previous runner left open (a restart or upgrade during a
-//     problem) is closed. The fingerprint is stable across restarts, and the
-//     backend closes the latest open event of a fingerprint that started
-//     before the resolve ended; a resolve that matches no event stores
-//     nothing. An event this runner fires starts at or after its first poll,
-//     so these resolves never close it. A problem still present is raised
-//     again once its threshold passes.
-//   - A send can be shed or fail without the watcher knowing, so open events
-//     are sent again every resendEvery (5m), and a resolve is sent again for
-//     resendResolvedFor (15m). The event ID is derived from the fingerprint and
-//     startsAt, so a repeat names the same event.
+// State is kept in memory, so the first poll also resolves all three events,
+// ending a second before it: that closes an event an earlier runner left open
+// (a restart or upgrade during a problem). The resolve names no event this
+// runner knows, so the backend closes the open event of the alert's
+// fingerprint (its labels, which a restart does not change) that started
+// before the resolve ended; everything this runner fires starts at or after
+// its first poll. A problem still present is raised again once its threshold
+// passes.
 package vmalerthealth
 
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,16 +48,25 @@ import (
 const (
 	unreachableAfter  = 5 * time.Minute
 	failingAfter      = 10 * time.Minute
-	resendEvery       = 5 * time.Minute
-	resendResolvedFor = 15 * time.Minute
 	maxListedRules    = 20
 	maxErrorChars     = 300
 	responseBodyLimit = 16 << 20
+
+	// firingLead is how far ahead a firing alert's endsAt is, as vmalert puts
+	// it a few evaluations ahead; the forwarder reads a future endsAt as firing.
+	firingLead = 4 * time.Minute
+	// resolveRepeats is how many polls a resolve is sent on.
+	resolveRepeats = 3
 
 	alertUnreachable  = "VMAlertUnreachable"
 	alertReloadFailed = "VMAlertRulesReloadFailed"
 	alertRulesFailing = "VMAlertRulesFailing"
 )
+
+// alertNames is the order alerts go out in.
+var alertNames = []string{alertUnreachable, alertReloadFailed, alertRulesFailing}
+
+const startupDescription = "The runner started and closes any event an earlier runner left open; it raises the event again if the problem is still there."
 
 // ruleStatus is one rule as vmalert last evaluated it.
 type ruleStatus struct {
@@ -70,37 +77,37 @@ type ruleStatus struct {
 type Watcher struct {
 	URL  string // vmalert base URL, e.g. http://nudgebee-agent-vmalert.ns.svc:8880
 	HTTP *http.Client
-	// Send hands an Alertmanager webhook body ({"alerts": [...]}) to the
-	// runner's alert intake.
-	Send func(body []byte)
+	// Send forwards a JSON array of alerts in vmalert's Alertmanager v2 shape,
+	// as alerts.Forwarder.ForwardRuleAlerts takes it; now is when they were
+	// made, against which endsAt tells firing from resolved.
+	Send func(body []byte, now time.Time)
 	// Namespace and Name are the vmalert Deployment the events are about.
 	Namespace, Name string
 	Logger          *slog.Logger
 	Now             func() time.Time
-	// ResendEvery is how often open events and recent resolves are sent
-	// again; 0 means resendEvery.
-	ResendEvery time.Duration
 
 	mu               sync.Mutex
+	started          bool
 	unreachableSince time.Time
 	failingSince     map[string]time.Time // rule ID -> first failed poll
-	open             map[string]openAlert // alertname -> what was sent
-	closed           map[string]openAlert // alertname -> resolve to repeat
-	lastResend       time.Time
+	events           map[string]*event    // alertname -> what is being sent
 }
 
-type openAlert struct {
-	startsAt    string
-	endsAt      string // closed only
-	summary     string
-	description string
+// event is one alert being sent: firing, or a resolve still to repeat.
+type event struct {
+	firing       bool
+	startsAt     time.Time
+	endsAt       time.Time // resolves only
+	resolvesLeft int
+	summary      string
+	description  string
+	// next is a firing held until this resolve's repeats are sent.
+	next *event
 }
 
 type alert struct {
-	Status      string            `json:"status"`
 	StartsAt    string            `json:"startsAt"`
-	EndsAt      string            `json:"endsAt,omitempty"`
-	Fingerprint string            `json:"fingerprint"`
+	EndsAt      string            `json:"endsAt"`
 	Labels      map[string]string `json:"labels"`
 	Annotations map[string]string `json:"annotations"`
 }
@@ -119,49 +126,45 @@ func (w *Watcher) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// Poll reads vmalert once and sends the events whose state changed.
+// Poll reads vmalert once and sends the alerts that are firing or resolving.
 func (w *Watcher) Poll(ctx context.Context) {
 	now := w.now()
 	rules, rulesErr := w.fetchRules(ctx)
 	reloadOK, reloadErr := w.fetchReloadOK(ctx)
 
 	w.mu.Lock()
-	var firing, resolved []string
-	set := func(name string, on bool, summary, description string, since time.Time) {
-		o, isOpen := w.open[name]
-		switch {
-		case on && isOpen:
-			// Keep the latest text for the repeats.
-			o.summary, o.description = summary, description
-			w.open[name] = o
-		case on:
-			// Start after the last resolve of this name, which may still be
-			// repeated: the backend closes by fingerprint any open event that
-			// started before a resolve ended. VMAlertRulesFailing starts at a
-			// rule's first failure, which can be earlier.
-			if c, ok := w.closed[name]; ok {
-				if ended, err := time.Parse(time.RFC3339, c.endsAt); err == nil && !since.After(ended) {
-					since = ended.Add(time.Second)
-				}
-			}
-			w.open[name] = openAlert{startsAt: since.UTC().Format(time.RFC3339), summary: summary, description: description}
-			firing = append(firing, name)
-		case isOpen:
-			resolved = append(resolved, name)
+	if !w.started {
+		w.started = true
+		w.failingSince = map[string]time.Time{}
+		w.events = map[string]*event{}
+		// Close what an earlier runner may have left open.
+		before := now.Add(-time.Second)
+		for _, name := range alertNames {
+			w.events[name] = &event{startsAt: before, endsAt: before, resolvesLeft: resolveRepeats,
+				summary: summaries[name], description: startupDescription}
 		}
 	}
-	var startup []string
-	if w.open == nil {
-		w.open = map[string]openAlert{}
-		w.closed = map[string]openAlert{}
-		w.failingSince = map[string]time.Time{}
-		w.lastResend = now
-		// Close what a previous runner may have left open.
-		before := now.Add(-time.Second).UTC().Format(time.RFC3339)
-		for _, name := range []string{alertUnreachable, alertReloadFailed, alertRulesFailing} {
-			w.closed[name] = openAlert{startsAt: before, endsAt: before, summary: summaries[name],
-				description: "The runner started and closes any event an earlier runner left open; it raises the event again if the problem is still there."}
-			startup = append(startup, name)
+	// A problem that comes back while its resolve is still being repeated
+	// fires only after the last repeat: the episodes would name a repeat
+	// read after the new firing as that firing's resolve, so stopping the
+	// repeats instead would leave the old event open whenever its first
+	// resolve was lost. The hold is at most resolveRepeats polls.
+	set := func(name string, on bool, summary, description string, since time.Time) {
+		e := w.events[name]
+		switch {
+		case on && e != nil && e.firing:
+			e.summary, e.description = summary, description
+		case on && e != nil:
+			if e.next == nil {
+				e.next = &event{firing: true, startsAt: since}
+			}
+			e.next.summary, e.next.description = summary, description
+		case on:
+			w.events[name] = &event{firing: true, startsAt: since, summary: summary, description: description}
+		case e != nil && e.firing:
+			e.firing, e.endsAt, e.resolvesLeft = false, now, resolveRepeats
+		case e != nil:
+			e.next = nil
 		}
 	}
 
@@ -185,46 +188,46 @@ func (w *Watcher) Poll(ctx context.Context) {
 			summaries[alertReloadFailed],
 			"vmalert's last reload of the rule files failed, so it still evaluates the rules it loaded before. A rule added or changed since then is not in effect. vmalert's log names the file and the error.",
 			now)
+	} else if rulesErr == nil {
+		// vmalert answers but its reload metric can't be read (missing, or
+		// with labels this check does not match): no reload failure can be
+		// raised until it can.
+		w.logger().Debug("vmalert reload check skipped", "err", reloadErr)
 	}
 
-	endsAt := now.UTC().Format(time.RFC3339)
-	for _, name := range resolved {
-		o := w.open[name]
-		o.endsAt = endsAt
-		w.closed[name] = o
-		delete(w.open, name)
-	}
-	// Repeat what is open, and recent resolves, in case a send was lost.
-	var repeatFiring, repeatResolved []string
-	every := w.ResendEvery
-	if every <= 0 {
-		every = resendEvery
-	}
-	if now.Sub(w.lastResend) >= every {
-		w.lastResend = now
-		for name := range w.open {
-			if !slices.Contains(firing, name) {
-				repeatFiring = append(repeatFiring, name)
+	// Resolves go out before firings, so a held firing that starts on its
+	// resolve's last repeat is read after it.
+	var out []alert
+	for _, name := range alertNames {
+		e := w.events[name]
+		if e == nil || e.firing {
+			continue
+		}
+		out = append(out, w.alert(name, e, e.endsAt))
+		if e.resolvesLeft--; e.resolvesLeft == 0 {
+			if e.next != nil {
+				w.events[name] = e.next
+			} else {
+				delete(w.events, name)
 			}
 		}
-		for name, o := range w.closed {
-			ended, _ := time.Parse(time.RFC3339, o.endsAt)
-			switch {
-			case now.Sub(ended) > resendResolvedFor:
-				delete(w.closed, name)
-			case !slices.Contains(resolved, name):
-				repeatResolved = append(repeatResolved, name)
-			}
-		}
-		sort.Strings(repeatFiring)
-		sort.Strings(repeatResolved)
 	}
-	body := w.webhook(append(firing, repeatFiring...), append(append(startup, resolved...), repeatResolved...))
+	for _, name := range alertNames {
+		if e := w.events[name]; e != nil && e.firing {
+			out = append(out, w.alert(name, e, now.Add(firingLead)))
+		}
+	}
 	w.mu.Unlock()
 
-	if body != nil {
-		w.Send(body)
+	if len(out) == 0 {
+		return
 	}
+	body, err := json.Marshal(out)
+	if err != nil {
+		w.logger().Warn("vmalert health: encode alerts", "err", err)
+		return
+	}
+	w.Send(body, now)
 }
 
 // trackFailing raises one event while any rule has failed for failingAfter.
@@ -294,54 +297,26 @@ var severities = map[string]string{
 	alertRulesFailing: "warning",
 }
 
-// summaries are the events' summaries; VMAlertRulesFailing's names the count
-// when it fires.
+// summaries are the events' summaries, also sent with the startup resolve;
+// VMAlertRulesFailing's names the count when it fires.
 var summaries = map[string]string{
 	alertUnreachable:  "vmalert has not answered for 5 minutes",
 	alertReloadFailed: "vmalert refused the alert rule files",
 	alertRulesFailing: "Alert rules are failing in vmalert",
 }
 
-// webhook builds the Alertmanager body: firing names are in open, resolved
-// ones in closed. Called with mu held.
-func (w *Watcher) webhook(firing, resolved []string) []byte {
-	if len(firing)+len(resolved) == 0 {
-		return nil
+func (w *Watcher) alert(name string, e *event, endsAt time.Time) alert {
+	return alert{
+		StartsAt: e.startsAt.UTC().Format(time.RFC3339),
+		EndsAt:   endsAt.UTC().Format(time.RFC3339),
+		Labels: map[string]string{
+			"alertname":  name,
+			"severity":   severities[name],
+			"namespace":  w.Namespace,
+			"deployment": w.Name,
+		},
+		Annotations: map[string]string{"summary": e.summary, "description": e.description},
 	}
-	var alerts []alert
-	add := func(o openAlert, name, status string) {
-		alerts = append(alerts, alert{
-			Status:      status,
-			StartsAt:    o.startsAt,
-			EndsAt:      o.endsAt,
-			Fingerprint: w.fingerprint(name),
-			Labels: map[string]string{
-				"alertname":  name,
-				"severity":   severities[name],
-				"namespace":  w.Namespace,
-				"deployment": w.Name,
-			},
-			Annotations: map[string]string{"summary": o.summary, "description": o.description},
-		})
-	}
-	for _, name := range firing {
-		add(w.open[name], name, "firing")
-	}
-	for _, name := range resolved {
-		add(w.closed[name], name, "resolved")
-	}
-	body, err := json.Marshal(map[string]any{"alerts": alerts})
-	if err != nil {
-		return nil
-	}
-	return body
-}
-
-// fingerprint is stable per event and vmalert, so a resolve sent after a
-// runner restart still closes the event the earlier runner opened.
-func (w *Watcher) fingerprint(name string) string {
-	h := sha256.Sum256([]byte("vmalerthealth|" + name + "|" + w.Namespace + "/" + w.Name))
-	return hex.EncodeToString(h[:8])
 }
 
 func (w *Watcher) fetchRules(ctx context.Context) ([]ruleStatus, error) {

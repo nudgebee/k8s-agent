@@ -230,7 +230,15 @@ func (f *Forwarder) handleVMAlert(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 	received := time.Now()
 
-	f.spawnForward("vmalert", func() { f.ForwardRuleAlerts("vmalert", body, received) })
+	f.ForwardRuleAlertsInBackground("vmalert", body, received)
+}
+
+// ForwardRuleAlertsInBackground is ForwardRuleAlerts on the forward pool: it
+// returns at once, so a slow collector does not hold up the caller. When the
+// pool is full the send is shed and counted, like any other forward; callers
+// re-send what is still firing.
+func (f *Forwarder) ForwardRuleAlertsInBackground(source string, body []byte, received time.Time) {
+	f.spawnForward(source, func() { f.ForwardRuleAlerts(source, body, received) })
 }
 
 // ForwardRuleAlerts forwards rule alerts in vmalert's shape (an Alertmanager v2
