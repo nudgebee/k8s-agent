@@ -8,7 +8,8 @@ the kubelet's names, into ClickHouse's TimeSeries table
 creates the table). Otherwise the file is empty and the collector runs as
 before. The ConfigMap exists whenever the collector does, as its pod mounts it.
 
-The Role lets the collector find the node-agent pods in this namespace.
+The Role lets the collector find the node-agent pods in this namespace; the
+ClusterRole lets it list nodes and read each kubelet's /metrics for PVC usage.
 */ -}}
 {{- if index (default (dict) (index .Values "opentelemetry-collector")) "enabled" }}
 {{- $ts := and (include "nudgebee-agent.clickhouse.installed" .) (dig "timeseries" "enabled" false .Values.clickhouse) }}
@@ -159,18 +160,41 @@ data:
                 # these series stand in for it.
                 - target_label: job
                   replacement: kube-state-metrics
+            # PVC usage from every node's kubelet, for volume rightsizing, the
+            # workload storage panels and the disk forecast. Only volumes
+            # mounted on a node report stats, as on a Prometheus cluster. Needs
+            # egress from this pod to each node's port 10250 and the
+            # nodes/metrics ClusterRole below; nodes/proxy is not granted.
+            # The node role's address is already the kubelet's port.
+            - job_name: nudgebee-kubelet-volumes
+              scrape_interval: 120s
+              scrape_timeout: 60s
+              scheme: https
+              tls_config:
+                insecure_skip_verify: true
+              authorization:
+                credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+              kubernetes_sd_configs:
+                - role: node
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_node_name]
+                  target_label: node
+              metric_relabel_configs:
+                - source_labels: [__name__]
+                  regex: kubelet_volume_stats_(used|capacity|available)_bytes
+                  action: keep
     processors:
       # Only the metrics the service map reads (runner/pkg/servicemap/queries.go),
-      # plus container and node CPU and memory (renamed above) and the runner's
-      # kube-state-metrics series, for rightsizing, anomalies and charts, and
-      # the log message counts behind the error counts, log patterns and log
-      # spike events (one series per container, level and pattern: tens per
-      # node).
+      # plus container and node CPU and memory (renamed above), the runner's
+      # kube-state-metrics series and the kubelet's PVC usage, for rightsizing,
+      # anomalies and charts, and the log message counts behind the error
+      # counts, log patterns and log spike events (one series per container,
+      # level and pattern: tens per node).
       filter/node_agent_ts:
         error_mode: ignore
         metrics:
           metric:
-            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_log_messages_total|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$") and not IsMatch(name, "^kube_")
+            - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_log_messages_total|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$") and not IsMatch(name, "^kube_") and not IsMatch(name, "^kubelet_volume_stats_(used|capacity|available)_bytes$")
     exporters:
       # Writes as the clickhouse exporter's user: the read-only user can't insert.
       prometheus_remote_write/clickhouse_ts:
@@ -217,6 +241,39 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ .Release.Name }}-collector-timeseries
+subjects:
+  - kind: ServiceAccount
+    {{- /* The collector chart's serviceAccountName rule. */}}
+    {{- $saDefault := ternary (include "nudgebee-agent.otelcollector.servicename" .) "default" (dig "serviceAccount" "create" true $collector) }}
+    name: {{ default $saDefault (dig "serviceAccount" "name" "" $collector) }}
+    namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nudgebee-agent.fullname" . }}-collector-kubelet-volumes
+  labels:
+    {{- include "nudgebee-agent.labels" . | nindent 4 }}
+rules:
+  # Node discovery, and the kubelet's /metrics. Not nodes/proxy: on older
+  # clusters it reaches the kubelet's exec and run endpoints.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [nodes/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "nudgebee-agent.fullname" . }}-collector-kubelet-volumes
+  labels:
+    {{- include "nudgebee-agent.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "nudgebee-agent.fullname" . }}-collector-kubelet-volumes
 subjects:
   - kind: ServiceAccount
     {{- /* The collector chart's serviceAccountName rule. */}}

@@ -1085,6 +1085,10 @@ clickhouse:
   # (the render fails while <http_handlers> is there), and the collector's own
   # metrics/node_agent_ts pipeline with its exporter and extension.
   timeseries:
+    # Also scrapes every node's kubelet (port 10250) for PVC usage, with a
+    # ClusterRole on nodes and nodes/metrics. A NetworkPolicy that blocks the
+    # collector's egress to the nodes' port 10250 leaves volume rightsizing,
+    # the storage panels and the disk forecast without data.
     enabled: false
     # The cluster label on the written metrics, which the runner's queries
     # select (TIMESERIES_CLUSTER). Empty: the kube-system namespace's UID,
