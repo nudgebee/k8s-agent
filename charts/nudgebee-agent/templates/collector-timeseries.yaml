@@ -165,13 +165,19 @@ data:
             # mounted on a node report stats, as on a Prometheus cluster. Needs
             # egress from this pod to each node's port 10250 and the
             # nodes/metrics ClusterRole below; nodes/proxy is not granted.
-            # The node role's address is already the kubelet's port.
+            # The node role's address is already the kubelet's port. Most
+            # kubelets serve a self-signed certificate, so it is not verified
+            # unless clickhouse.timeseries.kubeletInsecureSkipVerify is false.
             - job_name: nudgebee-kubelet-volumes
               scrape_interval: 120s
               scrape_timeout: 60s
               scheme: https
               tls_config:
+                {{- if dig "timeseries" "kubeletInsecureSkipVerify" true .Values.clickhouse }}
                 insecure_skip_verify: true
+                {{- else }}
+                ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+                {{- end }}
               authorization:
                 credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
               kubernetes_sd_configs:

@@ -580,6 +580,18 @@ jobs:
           [ "$(cluster --set clickhouse.timeseries.clusterName=prod-eu \
                  --set 'runner.additional_env_vars[0].name=TIMESERIES_CLUSTER' --set 'runner.additional_env_vars[0].value=mine')" = "prod-eu mine" ] \
             || fail "own TIMESERIES_CLUSTER: doubled or overridden"
+          # The kubelet scrape skips certificate verification by default (most
+          # kubelets serve a self-signed certificate); set false, it verifies
+          # with the service account's CA and does not skip.
+          kubelet_tls() { render --set clickhouse.timeseries.enabled=true "$@" | python3 -c '
+          import sys, yaml, json
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          col = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "nudgebee-agent-collector-timeseries")
+          jobs = yaml.safe_load(col["data"]["timeseries.yaml"])["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"]
+          print(json.dumps(next(j for j in jobs if j["job_name"] == "nudgebee-kubelet-volumes")["tls_config"], sort_keys=True))'; }
+          [ "$(kubelet_tls)" = '{"insecure_skip_verify": true}' ] || fail "kubelet TLS default: $(kubelet_tls)"
+          [ "$(kubelet_tls --set clickhouse.timeseries.kubeletInsecureSkipVerify=false)" = '{"ca_file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}' ] \
+            || fail "kubeletInsecureSkipVerify=false: $(kubelet_tls --set clickhouse.timeseries.kubeletInsecureSkipVerify=false)"
           echo 'ok: clickhouse.timeseries'
 
       # The collector exits when its clickhouse exporters cannot create their

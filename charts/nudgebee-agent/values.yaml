@@ -1098,6 +1098,12 @@ clickhouse:
     # later: the runner selects only the new label, so data written before
     # the change (up to 7 days) drops out of queries until it expires.
     clusterName: ""
+    # Skip verifying the kubelet's serving certificate when scraping PVC usage.
+    # Most kubelets serve a self-signed certificate that the cluster CA does
+    # not sign, and verification fails. Set false where kubelet serving
+    # certificates are signed by the cluster CA (serverTLSBootstrap): the
+    # collector then verifies them with its service account's ca.crt.
+    kubeletInsecureSkipVerify: true
   # More volumes and mounts for the ClickHouse container. Both go through tpl.
   # The reader user is no longer mounted from here: an entry named
   # nudgebee-reader-users (from values written for earlier charts) is skipped.
