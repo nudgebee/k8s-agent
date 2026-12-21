@@ -180,6 +180,8 @@ func (r *Runner) handleWaitForJob(ctx context.Context, params map[string]any) (a
 			status, reason = "Failed", msg
 		} else if msg, stuck := r.unschedulable(ctx, jobName, time.Now()); stuck {
 			status, reason = "Failed", msg
+		} else if msg, stuck := r.podNeverCreated(ctx, job, time.Now()); stuck {
+			status, reason = "Failed", msg
 		}
 	}
 	out := map[string]any{

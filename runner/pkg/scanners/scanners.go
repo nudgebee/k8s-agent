@@ -51,7 +51,11 @@ const (
 
 	// unschedulableGrace is how long a pod may stay Unschedulable before the Job
 	// is reported Failed. Long enough for a cluster autoscaler to add a node.
-	unschedulableGrace       = 5 * time.Minute
+	unschedulableGrace = 5 * time.Minute
+	// noPodGrace is how long a started Job may have no pod at all before it is
+	// reported Failed: admission (an OpenShift SCC, Pod Security, a webhook or a
+	// quota) refused every pod the Job controller tried to create.
+	noPodGrace               = 2 * time.Minute
 	defaultMaxConcurrent int = 5
 	// 64 MiB raw stdout cap — large enough to absorb trivy_cis (~17 MiB) and
 	// kube_bench full reports without truncation. Agent gzips before sending,
@@ -410,6 +414,59 @@ func (r *Runner) unschedulable(ctx context.Context, jobName string, now time.Tim
 		}
 	}
 	return "", false
+}
+
+// podNeverCreated reports whether the Job has had no pod for longer than
+// noPodGrace since the Job controller started it. Admission refusing the pod
+// leaves no pod for imagePullFailure or unschedulable to look at and earns the
+// Job no condition until its deadline, so it would poll "Running" until the
+// orchestrator gave up. The reason is the Job controller's newest FailedCreate
+// event, which carries admission's message. The grace counts from startTime,
+// which the controller clears while a Job is suspended (schedule_k8s_job
+// creates one suspended when it copies pull secrets).
+func (r *Runner) podNeverCreated(ctx context.Context, job *batchv1.Job, now time.Time) (string, bool) {
+	if job.Status.Active > 0 || job.Status.StartTime == nil || now.Sub(job.Status.StartTime.Time) <= noPodGrace {
+		return "", false
+	}
+	pods, err := r.Client.CoreV1().Pods(r.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: jobNameSelectorLabel + "=" + job.Name,
+	})
+	if err != nil || len(pods.Items) > 0 {
+		return "", false
+	}
+	reason := fmt.Sprintf("no pod created for the Job in %s", noPodGrace)
+	events, err := r.Client.CoreV1().Events(r.Namespace).List(ctx, metav1.ListOptions{
+		FieldSelector: "involvedObject.kind=Job,involvedObject.name=" + job.Name + ",reason=FailedCreate",
+	})
+	if err != nil {
+		return reason, true
+	}
+	var newest *corev1.Event
+	for i := range events.Items {
+		e := &events.Items[i]
+		if e.InvolvedObject.Kind != "Job" || e.InvolvedObject.Name != job.Name || e.Reason != "FailedCreate" {
+			continue
+		}
+		if newest == nil || eventTime(e).After(eventTime(newest)) {
+			newest = e
+		}
+	}
+	if newest != nil {
+		reason = "pod not created: " + newest.Message
+	}
+	return reason, true
+}
+
+func eventTime(e *corev1.Event) time.Time {
+	switch {
+	case !e.LastTimestamp.IsZero():
+		return e.LastTimestamp.Time
+	case !e.EventTime.IsZero():
+		return e.EventTime.Time
+	case !e.FirstTimestamp.IsZero():
+		return e.FirstTimestamp.Time
+	}
+	return e.CreationTimestamp.Time
 }
 
 // fetchPodLogs reads at most LogCapBytes from the (single) pod the Job
