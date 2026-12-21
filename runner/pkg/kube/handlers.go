@@ -44,7 +44,15 @@ func Handlers(c *Client, k *KubectlExecutor, accountID string) map[string]dispat
 			if err != nil {
 				return nil, err
 			}
-			y, err := yaml.Marshal(SnakeKeysDeep(data))
+			// Renamed keys can't be turned back (clusterIP → cluster_ip →
+			// clusterIp), so a caller that sends the YAML back to
+			// replace_workload asks for the object as Kubernetes has it.
+			if params.OriginalKeys {
+				data = singleNamed(data, params)
+			} else {
+				data = SnakeKeysDeep(data)
+			}
+			y, err := yaml.Marshal(data)
 			if err != nil {
 				return nil, err
 			}
@@ -110,4 +118,13 @@ func wrapAsFinding(accountID string, payload any) (any, error) {
 		return nil, err
 	}
 	return enrichers.FindingResponse(accountID, uuid.Nil, block)
+}
+
+// singleNamed unwraps the one object a lookup by a single name found: what
+// `kubectl get <kind> <name> -o yaml` shows. Anything else stays a list.
+func singleNamed(data any, p GetParams) any {
+	if list, ok := data.([]any); ok && p.Name != "" && len(list) == 1 {
+		return list[0]
+	}
+	return data
 }
