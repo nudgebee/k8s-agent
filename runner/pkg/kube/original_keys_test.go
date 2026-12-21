@@ -83,6 +83,10 @@ func TestGetResourceYAML_OriginalKeysCanBeSentBack(t *testing.T) {
 	if !reflect.DeepEqual(got, wantObj) {
 		t.Errorf("got  %v\nwant %v", got, wantObj)
 	}
+	params["name"] = "gone"
+	if _, err := Handlers(c, nil, "acc")["get_resource_yaml"](context.Background(), params); err == nil {
+		t.Error("a name that isn't there must be an error, not an empty list")
+	}
 	if _, err := unmarshalList(resourceYAML(t, c, map[string]any{"kind": "Pod", "namespace": "app", "original_keys": true})); err != nil {
 		t.Errorf("without a name it stays a list: %v", err)
 	}
