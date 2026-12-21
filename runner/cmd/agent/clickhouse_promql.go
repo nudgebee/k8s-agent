@@ -61,24 +61,19 @@ func clickhousePromQLURL(cfg *config.Config) string {
 }
 
 // clickhousePromQLRequests gives requests to chURL basic auth as the
-// ClickHouse user and query limits (clickhouseQueryLimits), and leaves the
-// client's configured authorizer for any Prometheus that SetURL points it at
-// later. Set once, at startup: the URL changes at runtime, the authorizer
+// ClickHouse user and query limits (clickhouseQueryLimits, with maxMemory
+// bytes per query), and leaves the client's configured authorizer for any
+// Prometheus that SetURL points it at later. Set once, at startup: the URL changes at runtime, the authorizer
 // does not. It returns the ClickHouse authorizer, for other requests to chURL.
-func clickhousePromQLRequests(c *prometheus.Client, chURL, user, password string) prometheus.Authorizer {
+func clickhousePromQLRequests(c *prometheus.Client, chURL, user, password string, maxMemory int64) prometheus.Authorizer {
 	var maxWait time.Duration
 	if c.HTTP != nil {
 		maxWait = c.HTTP.Timeout
 	}
-	limits := &clickhouseQueryLimits{auth: prometheus.NewBasicAuth(user, password), maxWait: maxWait}
+	limits := &clickhouseQueryLimits{auth: prometheus.NewBasicAuth(user, password), maxWait: maxWait, maxMemory: maxMemory}
 	c.Auth = prometheus.ForURL(chURL, limits, c.Auth)
 	return limits
 }
-
-// clickhousePromQLMaxMemory caps one PromQL query's memory in ClickHouse
-// (max_memory_usage), so a broad query cannot take the memory that inserts
-// and the other queries share (the chart's pod limit is 2000Mi).
-const clickhousePromQLMaxMemory = 1_000_000_000
 
 // clickhouseQueryLimits bounds each PromQL query ClickHouse runs. ClickHouse
 // takes the Prometheus API's `timeout` for a setting it does not know and
@@ -86,10 +81,22 @@ const clickhousePromQLMaxMemory = 1_000_000_000
 // PromQL query to the end even after the client has gone (it ignores
 // cancel_http_readonly_queries_on_client_close there), so max_execution_time
 // is also kept within the caller's deadline and the HTTP client's timeout:
-// a query no one waits for any more stops. Then the auth is applied.
+// a query no one waits for any more stops. maxMemory becomes
+// max_memory_usage (config.ClickHousePromQLMaxMemory). Then the auth is
+// applied.
 type clickhouseQueryLimits struct {
-	auth    prometheus.Authorizer
-	maxWait time.Duration // the HTTP client's timeout; 0 for none
+	auth      prometheus.Authorizer
+	maxWait   time.Duration // the HTTP client's timeout; 0 for none
+	maxMemory int64         // bytes; 0 or less sends the default
+}
+
+// clickhouseMaxMemory is n, or the default when n is not positive: ClickHouse
+// takes a max_memory_usage of 0 as no limit.
+func clickhouseMaxMemory(n int64) int64 {
+	if n > 0 {
+		return n
+	}
+	return config.DefaultClickHousePromQLMaxMemory
 }
 
 func (l *clickhouseQueryLimits) Apply(ctx context.Context, req *http.Request) error {
@@ -109,7 +116,7 @@ func (l *clickhouseQueryLimits) Apply(ctx context.Context, req *http.Request) er
 		// Whole seconds, at least 1: 0 would mean no limit.
 		q.Set("max_execution_time", strconv.FormatInt(max(1, int64(math.Ceil(wait.Seconds()))), 10))
 	}
-	q.Set("max_memory_usage", strconv.Itoa(clickhousePromQLMaxMemory))
+	q.Set("max_memory_usage", strconv.FormatInt(clickhouseMaxMemory(l.maxMemory), 10))
 	req.URL.RawQuery = q.Encode()
 	return l.auth.Apply(ctx, req)
 }

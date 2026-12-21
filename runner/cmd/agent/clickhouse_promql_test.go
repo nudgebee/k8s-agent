@@ -82,7 +82,7 @@ func newFallbackClient(t *testing.T, ch *fakeClickHouse) (*prometheus.Client, st
 	t.Cleanup(srv.Close)
 	chURL := srv.URL + clickhousePromQLPath
 	c := prometheus.New("", &http.Client{Timeout: 5 * time.Second})
-	clickhousePromQLRequests(c, chURL, "default", "pw")
+	clickhousePromQLRequests(c, chURL, "default", "pw", 0)
 	return c, chURL
 }
 
@@ -342,6 +342,28 @@ func TestClickHousePromQLQueryLimits(t *testing.T) {
 	defer prom.mu.Unlock()
 	if p := prom.params[0]; p.Get("timeout") != "30s" || p.Has("max_execution_time") || p.Has("max_memory_usage") || prom.auth[0] != ":" {
 		t.Errorf("prometheus got %v auth=%q; want the request unchanged", p, prom.auth[0])
+	}
+}
+
+// max_memory_usage is the configured cap, or the default when none is set:
+// ClickHouse would take 0 as no limit.
+func TestClickHouseQueryLimitsMaxMemory(t *testing.T) {
+	for _, tc := range []struct {
+		maxMemory int64
+		want      string
+	}{
+		{0, "1000000000"},
+		{-1, "1000000000"},
+		{2_000_000_000, "2000000000"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://ch/prometheus/api/v1/query?query=up", nil)
+		limits := &clickhouseQueryLimits{auth: prometheus.NewBasicAuth("default", "pw"), maxMemory: tc.maxMemory}
+		if err := limits.Apply(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if got := req.URL.Query().Get("max_memory_usage"); got != tc.want {
+			t.Errorf("maxMemory %d: max_memory_usage = %q; want %s", tc.maxMemory, got, tc.want)
+		}
 	}
 }
 

@@ -101,6 +101,8 @@ func TestFromEnv_ReadsAllFields(t *testing.T) {
 		// The logs check falls back to otel_logs in that database.
 		ClickHouseLogsDatabase: "default",
 		ClickHouseLogsTable:    "otel_logs",
+
+		ClickHousePromQLMaxMemory: DefaultClickHousePromQLMaxMemory,
 	}
 	if !reflect.DeepEqual(c, want) {
 		t.Errorf("Config\n got:  %+v\n want: %+v", c, want)
@@ -340,6 +342,32 @@ func TestFromEnv_ClickHouseLogsTableFromEnv(t *testing.T) {
 	}
 	if c.ClickHouseLogsDatabase != "logs_db" || c.ClickHouseLogsTable != "app_logs" {
 		t.Errorf("logs table = %q.%q; want logs_db.app_logs", c.ClickHouseLogsDatabase, c.ClickHouseLogsTable)
+	}
+}
+
+// CLICKHOUSE_PROMQL_MAX_MEMORY sets the cap; unset, 0, negative or not a
+// number keeps the default, since ClickHouse takes 0 as no limit.
+func TestFromEnv_ClickHousePromQLMaxMemory(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want int64
+	}{
+		{"", DefaultClickHousePromQLMaxMemory},
+		{"3000000000", 3_000_000_000},
+		{"0", DefaultClickHousePromQLMaxMemory},
+		{"-1", DefaultClickHousePromQLMaxMemory},
+		{"2GB", DefaultClickHousePromQLMaxMemory},
+	} {
+		t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
+		t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
+		t.Setenv("CLICKHOUSE_PROMQL_MAX_MEMORY", tc.env)
+		c, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ClickHousePromQLMaxMemory != tc.want {
+			t.Errorf("CLICKHOUSE_PROMQL_MAX_MEMORY=%q: got %d; want %d", tc.env, c.ClickHousePromQLMaxMemory, tc.want)
+		}
 	}
 }
 

@@ -40,6 +40,9 @@ type clickhouseLabels struct {
 	cluster string
 	// active reports whether PromQL currently goes to ClickHouse.
 	active func() bool
+	// maxMemory is each lookup's max_memory_usage, the same as PromQL's;
+	// 0 or less gives the default.
+	maxMemory int64
 }
 
 // values runs one lookup. params are the Prometheus API's: start, end,
@@ -49,7 +52,7 @@ func (l *clickhouseLabels) values(ctx context.Context, label string, params url.
 		Table:     timeSeriesTable,
 		Label:     label,
 		Cluster:   l.cluster,
-		MaxMemory: clickhousePromQLMaxMemory,
+		MaxMemory: clickhouseMaxMemory(l.maxMemory),
 	}
 	var err error
 	if q.Start, err = parsePromTime(params.Get("start")); err != nil {

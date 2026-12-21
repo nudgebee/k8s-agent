@@ -11,6 +11,8 @@
 //	                             PromQL sent to ClickHouse (empty = no filter)
 //	KUBE_STATE_METRICS_ENABLED - serve kube-state-metrics series from the informer
 //	                             cache at /metrics/kube-state (default false)
+//	CLICKHOUSE_PROMQL_MAX_MEMORY - bytes one PromQL or label-values query may use
+//	                             in ClickHouse (default 1000000000)
 package config
 
 import (
@@ -23,6 +25,11 @@ import (
 	"strings"
 	"time"
 )
+
+// DefaultClickHousePromQLMaxMemory is ClickHousePromQLMaxMemory when
+// CLICKHOUSE_PROMQL_MAX_MEMORY is unset, sized for the chart's ClickHouse pod
+// limit (2000Mi).
+const DefaultClickHousePromQLMaxMemory = 1_000_000_000
 
 type Config struct {
 	AuthSecretKey   string
@@ -376,6 +383,12 @@ type Config struct {
 	// reader's queries at once and queues the rest, so ClickHouse doesn't
 	// refuse them. 0: no limit.
 	ClickHouseReaderMaxConcurrentQueries int
+	// ClickHousePromQLMaxMemory is the max_memory_usage, in bytes, of each
+	// PromQL and label-values query the runner sends to ClickHouse, so a
+	// broad query cannot take the memory that inserts and the other queries
+	// share. A value that is not a positive number gives the default:
+	// ClickHouse takes 0 as no limit.
+	ClickHousePromQLMaxMemory int64
 }
 
 // FromEnv reads config from env vars and returns it. Missing required fields
@@ -533,6 +546,10 @@ func FromEnv() (*Config, error) {
 	}
 	c.ClickHouseLogsDatabase = cmp(os.Getenv("CLICKHOUSE_LOGS_DATABASE"), c.ClickHouseDB)
 	c.ClickHouseReaderMaxConcurrentQueries = envInt("CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES", 0)
+	c.ClickHousePromQLMaxMemory = DefaultClickHousePromQLMaxMemory
+	if n, err := strconv.ParseInt(os.Getenv("CLICKHOUSE_PROMQL_MAX_MEMORY"), 10, 64); err == nil && n > 0 {
+		c.ClickHousePromQLMaxMemory = n
+	}
 	c.K8sWatchCustomResources, c.K8sWatchCustomResourcesErr = ParseK8sWatchCustomResources(os.Getenv("K8S_WATCH_CUSTOM_RESOURCES"))
 	if v, ok := os.LookupEnv("SCANNER_NODE_ACCESS_IMAGES"); ok {
 		c.ScannerNodeAccessImages, c.ScannerNodeAccessImagesSet = ParseNameSet(v), true

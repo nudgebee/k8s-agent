@@ -341,7 +341,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	var chLabels *clickhouseLabels
 	var chProxy *clickhouseProxy
 	if chPromQL != "" {
-		chAuth := clickhousePromQLRequests(promClient, chPromQL, cfg.ClickHouseUser, cfg.ClickHousePassword)
+		chAuth := clickhousePromQLRequests(promClient, chPromQL, cfg.ClickHouseUser, cfg.ClickHousePassword, cfg.ClickHousePromQLMaxMemory)
 		chLabels = &clickhouseLabels{
 			ch: chclient.New(chclient.Config{
 				Host:       cfg.ClickHouseHost,
@@ -351,8 +351,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				Database:   cfg.ClickHouseDB,
 				SSLEnabled: cfg.ClickHouseSSL,
 			}),
-			cluster: cfg.TimeSeriesCluster,
-			active:  func() bool { return promBackend(promClient, chPromQL) == promBackendClickHouse },
+			cluster:   cfg.TimeSeriesCluster,
+			active:    func() bool { return promBackend(promClient, chPromQL) == promBackendClickHouse },
+			maxMemory: cfg.ClickHousePromQLMaxMemory,
 		}
 		chProxy = &clickhouseProxy{labels: chLabels, url: chPromQL, auth: chAuth, http: promClient.HTTP}
 	}
