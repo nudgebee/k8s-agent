@@ -422,12 +422,15 @@ jobs:
           users = find("ConfigMap", "nudgebee-agent-clickhouse-users")
           job = find("Job", "nudgebee-agent-ch-timeseries-table")
           role = find("RoleBinding", "nudgebee-agent-collector-timeseries")
+          crole = find("ClusterRole", "nudgebee-agent-collector-kubelet-volumes")
+          crb = find("ClusterRoleBinding", "nudgebee-agent-collector-kubelet-volumes")
           col = find("ConfigMap", "nudgebee-agent-collector-timeseries")
           ts = yaml.safe_load(col["data"]["timeseries.yaml"]) if col else None
           if not want_on:
               assert ch is None or "20_timeseries.xml" not in ch["data"], "handler rendered"
               assert users is None or not any("enable_time_series_aggregate_functions" in v for v in users["data"].values()), "preview setting rendered"
               assert job is None and role is None, "Job or RoleBinding rendered"
+              assert crole is None and crb is None, "kubelet ClusterRole or binding rendered"
               assert col is None or ts == {}, ts
               for d in docs:
                   if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner":
@@ -476,7 +479,7 @@ jobs:
                           del labels[r["target_label"]]
               return labels
           keep = re.findall(r"IsMatch\(name, \"([^\"]+)\"\)", ts["processors"]["filter/node_agent_ts"]["metrics"]["metric"][0])
-          assert len(keep) == 3, keep
+          assert len(keep) == 4, keep
           def kept(name):
               return any(re.search(p, name) for p in keep)
           got = apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/app", "nb_node": "node-a"})
@@ -511,6 +514,17 @@ jobs:
           assert {"target_label": "job", "replacement": "kube-state-metrics"} in ks["relabel_configs"], ks
           for name in ("kube_pod_container_resource_requests", "kube_pod_owner", "kube_node_status_allocatable"):
               assert kept(name), name
+          # PVC usage from the kubelet, for volume rightsizing: only the three
+          # volume_stats bytes metrics, with nodes/metrics and never nodes/proxy.
+          kv = next(c for c in ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"] if c["job_name"] == "nudgebee-kubelet-volumes")
+          assert kv["scheme"] == "https" and kv["kubernetes_sd_configs"] == [{"role": "node"}], kv
+          assert kv["metric_relabel_configs"] == [{"source_labels": ["__name__"], "regex": "kubelet_volume_stats_(used|capacity|available)_bytes", "action": "keep"}], kv
+          for name in ("kubelet_volume_stats_used_bytes", "kubelet_volume_stats_capacity_bytes", "kubelet_volume_stats_available_bytes"):
+              assert kept(name), name
+          for name in ("kubelet_volume_stats_inodes", "kubelet_running_pods", "kubelet_volume_stats_used_bytes_total"):
+              assert not kept(name), name
+          assert crole["rules"] == [{"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]}, {"apiGroups": [""], "resources": ["nodes/metrics"], "verbs": ["get"]}], crole["rules"]
+          assert crb["subjects"][0]["name"] == "nudgebee-agent-opentelemetry-collector", crb["subjects"]
           runner = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
           env = {e["name"]: e.get("value") for e in runner["spec"]["template"]["spec"]["containers"][0]["env"]}
           assert env.get("KUBE_STATE_METRICS_ENABLED") == "true", env.get("KUBE_STATE_METRICS_ENABLED")
