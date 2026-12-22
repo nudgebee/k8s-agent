@@ -12,6 +12,49 @@ entries:
       charts.openshift.io/provider: NudgeBee
       charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
     apiVersion: v2
+    appVersion: 0.1.35-rc-5
+    created: "2026-12-22T10:57:06.924970528Z"
+    dependencies:
+    - condition: opentelemetry-collector.enabled
+      name: opentelemetry-collector
+      repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+      version: 0.171.1
+    description: NudgeBee Kubernetes agent — connects your cluster to the NudgeBee
+      backend for observability, cost, and incident automation.
+    digest: fe667e113b4e7626c5cddeb7005c542ed55b6ea44df6ccdd1c21b93085c4e29e
+    home: https://github.com/nudgebee/k8s-agent
+    icon: https://docs.nudgebee.com/img/logo.svg
+    keywords:
+    - kubernetes
+    - observability
+    - opentelemetry
+    - monitoring
+    - clickhouse
+    - kubewatch
+    - sre
+    kubeVersion: '>=1.24.0-0'
+    maintainers:
+    - email: support@nudgebee.com
+      name: NudgeBee
+      url: https://nudgebee.com
+    name: nudgebee-agent
+    sources:
+    - https://github.com/nudgebee/k8s-agent
+    type: application
+    urls:
+    - https://github.com/nudgebee/k8s-agent/releases/download/nudgebee-agent-0.1.35-rc-5/nudgebee-agent-0.1.35-rc-5.tgz
+    version: 0.1.35-rc-5
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/links: |
+        - name: Documentation
+          url: https://docs.nudgebee.com/docs/installation/agent/installation/
+        - name: Source
+          url: https://github.com/nudgebee/k8s-agent
+      charts.openshift.io/name: NudgeBee Agent
+      charts.openshift.io/provider: NudgeBee
+      charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
+    apiVersion: v2
     appVersion: 0.1.35-rc-4
     created: "2026-12-21T13:00:46.233938115Z"
     dependencies:
@@ -8126,4 +8169,4 @@ entries:
     urls:
     - https://nudgebee.github.io/k8s-agent/nudgebee-agent-0.0.0.tgz
     version: 0.0.0
-generated: "2026-12-21T13:00:46.23469095Z"
+generated: "2026-12-22T10:57:06.925532375Z"
