@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
 )
 
@@ -138,6 +139,30 @@ func ParseGetParams(p map[string]any) GetParams {
 	return gp
 }
 
+// validateTarget refuses a group, version, resource type, namespace or name
+// that is not a single segment of an API path, so that the resource read is
+// always the one the request named. client-go checks only the namespace and an
+// object's name.
+func (p GetParams) validateTarget() error {
+	for _, part := range []struct {
+		param  string
+		values []string
+	}{
+		{"group", []string{p.Group}},
+		{"version", []string{p.Version}},
+		{"resource_type", splitCSV(p.ResourceType)},
+		{"namespace", append([]string{p.Namespace}, p.Namespaces...)},
+		{"name", append([]string{p.Name}, p.Names...)},
+	} {
+		for _, v := range part.values {
+			if strings.Contains(v, "..") || len(rest.IsValidPathSegmentName(v)) > 0 {
+				return fmt.Errorf("kube: invalid %s %q", part.param, v)
+			}
+		}
+	}
+	return nil
+}
+
 // GetResource fetches resources matching p and returns them as a FLAT array
 // of unstructured objects.
 //
@@ -222,6 +247,9 @@ func (c *Client) eachResult(ctx context.Context, p GetParams, fn func(map[string
 	}
 	if p.Version == "" || p.ResourceType == "" {
 		return errors.New("kube: version and resource_type are required")
+	}
+	if err := p.validateTarget(); err != nil {
+		return err
 	}
 	release, err := c.acquireList(ctx, p)
 	if err != nil {
@@ -409,6 +437,9 @@ func (c *Client) ListResourceNames(ctx context.Context, p GetParams) ([]NamedRes
 	}
 	if p.Version == "" || p.ResourceType == "" {
 		return nil, errors.New("kube: version and resource_type are required")
+	}
+	if err := p.validateTarget(); err != nil {
+		return nil, err
 	}
 
 	gvr := schema.GroupVersionResource{Group: p.Group, Version: p.Version, Resource: p.ResourceType}
