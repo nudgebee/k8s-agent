@@ -3,7 +3,8 @@ The collector's second config file (see opentelemetry-collector.extraVolumes
 in values.yaml), merged into its main config: with clickhouse.timeseries.enabled
 a pipeline that scrapes this release's node agents and remote-writes the
 metrics the service map reads, and container and node CPU and memory under
-the kubelet's names, into ClickHouse's TimeSeries table
+the kubelet's names, into ClickHouse's TimeSeries table, and a second one for
+the metrics applications send over OTLP
 (clickhouse-configmap.yaml serves the endpoint, clickhouse-timeseries-job.yaml
 creates the table). Otherwise the file is empty and the collector runs as
 before. The ConfigMap exists whenever the collector does, as its pod mounts it.
@@ -14,6 +15,7 @@ ClusterRole lets it list nodes and read each kubelet's /metrics for PVC usage.
 {{- if index (default (dict) (index .Values "opentelemetry-collector")) "enabled" }}
 {{- $ts := and (include "nudgebee-agent.clickhouse.installed" .) (dig "timeseries" "enabled" false .Values.clickhouse) }}
 {{- $collector := index .Values "opentelemetry-collector" }}
+{{- $apps := and $ts (dig "timeseries" "applicationMetrics" true .Values.clickhouse) }}
 {{- $chUser := default "default" (dig "config" "exporters" "clickhouse" "username" "" $collector) }}
 apiVersion: v1
 kind: ConfigMap
@@ -201,6 +203,24 @@ data:
         metrics:
           metric:
             - not IsMatch(name, "^container_(net_tcp_(successful_connects|bytes_sent|bytes_received)|(http_requests|postgres_queries|mysql_queries|mongo_queries|redis_queries|memcached_queries|cassandra_queries|clickhouse_queries|foundationdb_requests|zookeeper_requests|kafka_requests|rabbitmq_messages|nats_messages|dubbo_requests|dns_requests)|oom_kills|restarts|resources_cpu_throttled_seconds|resources_disk_(size|used)_bytes)") and not IsMatch(name, "^(container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_log_messages_total|node_resources_(cpu_usage_seconds_total|cpu_logical_cores|memory_(total|available)_bytes))$") and not IsMatch(name, "^kube_") and not IsMatch(name, "^kubelet_volume_stats_(used|capacity|available)_bytes$")
+      {{- if $apps }}
+      # Tags each metric with the pod that sent it: replicas that send the same
+      # attributes would otherwise share one series.
+      k8s_attributes/apps_ts:
+        extract:
+          metadata: [k8s.namespace.name, k8s.pod.name, k8s.deployment.name, k8s.statefulset.name, k8s.daemonset.name, k8s.job.name]
+      # Queries select on namespace and pod, and on the exporter's own cluster
+      # label, which is not written over one the application set.
+      transform/apps_ts:
+        metric_statements:
+          - context: datapoint
+            statements:
+              - set(attributes["namespace"], resource.attributes["k8s.namespace.name"]) where attributes["namespace"] == nil
+              - set(attributes["pod"], resource.attributes["k8s.pod.name"]) where attributes["pod"] == nil
+              - set(attributes["exported_cluster"], attributes["cluster"]) where attributes["cluster"] != nil
+              - delete_key(attributes, "cluster")
+              - delete_key(resource.attributes, "cluster")
+      {{- end }}
     exporters:
       # Writes as the clickhouse exporter's user: the read-only user can't insert.
       prometheus_remote_write/clickhouse_ts:
@@ -214,6 +234,22 @@ data:
         external_labels:
           cluster: {{ . | quote }}
         {{- end }}
+      {{- if $apps }}
+      # The same table, with the resource attributes (workload, service) as labels.
+      prometheus_remote_write/clickhouse_apps_ts:
+        endpoint: http://{{ include "nudgebee-agent.clickhouse.servicename" . }}:8123/prometheus/api/v1/write
+        headers:
+          X-ClickHouse-User: {{ $chUser | quote }}
+          X-ClickHouse-Key: ${env:CLICKHOUSE_PASSWORD}
+        resource_to_telemetry_conversion:
+          enabled: true
+        remote_write_queue:
+          queue_size: 500 # a ClickHouse outage must not use up the collector's memory
+        {{- with include "nudgebee-agent.timeseriesCluster" . }}
+        external_labels:
+          cluster: {{ . | quote }}
+        {{- end }}
+      {{- end }}
     service:
       pipelines:
         # Counters stay cumulative, as remote write carries them.
@@ -221,6 +257,13 @@ data:
           receivers: [prometheus/node_agent_ts]
           processors: [memory_limiter, filter/node_agent_ts, batch]
           exporters: [prometheus_remote_write/clickhouse_ts]
+        {{- if $apps }}
+        # The metrics applications send over OTLP.
+        metrics/apps_ts:
+          receivers: [otlp]
+          processors: [memory_limiter, k8s_attributes/apps_ts, transform/apps_ts, batch]
+          exporters: [prometheus_remote_write/clickhouse_apps_ts]
+        {{- end }}
   {{- end }}
 {{- if $ts }}
 ---
@@ -269,6 +312,15 @@ rules:
   - apiGroups: [""]
     resources: [nodes/metrics]
     verbs: [get]
+{{- if $apps }}
+  # For k8s_attributes/apps_ts.
+  - apiGroups: [""]
+    resources: [pods, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, list, watch]
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

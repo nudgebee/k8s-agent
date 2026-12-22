@@ -1072,6 +1072,8 @@ clickhouse:
   #   extraVolumes, extraVolumeMounts and command.extraArgs: keep those
   #   entries when overriding the lists. Turning this on or off on a running
   #   install reaches the collector when its pod restarts;
+  # - it also writes there every metric applications send over OTLP
+  #   (applicationMetrics below);
   # - the runner serves a subset of kube-state-metrics (pod requests, limits,
   #   phase and owners, workload replicas, HPAs, node allocatable) from its
   #   informer cache at /metrics/kube-state, which only this pipeline scrapes,
@@ -1098,6 +1100,11 @@ clickhouse:
     # later: the runner selects only the new label, so data written before
     # the change (up to 7 days) drops out of queries until it expires.
     clusterName: ""
+    # Also store the metrics applications send to the collector over OTLP (ports
+    # 4317 and 4318), so charts, questions and alert rules can use them. All of
+    # them are kept: to store less, send less, and watch ClickHouse's disk and
+    # memory. Counters must be cumulative (the OTLP default).
+    applicationMetrics: true
     # Skip verifying the kubelet's serving certificate when scraping PVC usage.
     # Most kubelets serve a self-signed certificate that the cluster CA does
     # not sign, and verification fails. Set false where kubelet serving
