@@ -446,6 +446,11 @@ jobs:
           for want in ("CREATE TABLE IF NOT EXISTS default.node_agent_ts ENGINE = TimeSeries", "PARTITION BY toDate(timestamp)", "INTERVAL 7 DAY", "ttl_only_drop_parts = 1"):
               assert want in script, want
           assert role["subjects"][0]["name"] == "nudgebee-agent-opentelemetry-collector", role["subjects"]
+          # Metrics applications send over OTLP go into the same table. A processor
+          # that is not defined would stop the collector from starting.
+          apps = ts["service"]["pipelines"]["metrics/apps_ts"]
+          main = yaml.safe_load(next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))["data"]["relay"])
+          assert apps["receivers"] == ["otlp"] and all(x in ts["processors"] or x in main["processors"] for x in apps["processors"]), apps
           exp = ts["exporters"]["prometheus_remote_write/clickhouse_ts"]
           assert exp["endpoint"] == "http://nudgebee-agent-clickhouse:8123/prometheus/api/v1/write", exp
           assert exp["headers"]["X-ClickHouse-User"] == "default", exp
@@ -523,7 +528,7 @@ jobs:
               assert kept(name), name
           for name in ("kubelet_volume_stats_inodes", "kubelet_running_pods", "kubelet_volume_stats_used_bytes_total"):
               assert not kept(name), name
-          assert crole["rules"] == [{"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]}, {"apiGroups": [""], "resources": ["nodes/metrics"], "verbs": ["get"]}], crole["rules"]
+          assert crole["rules"] == [{"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]}, {"apiGroups": [""], "resources": ["nodes/metrics"], "verbs": ["get"]}, {"apiGroups": [""], "resources": ["pods", "namespaces"], "verbs": ["get", "list", "watch"]}, {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get", "list", "watch"]}], crole["rules"]
           assert crb["subjects"][0]["name"] == "nudgebee-agent-opentelemetry-collector", crb["subjects"]
           runner = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
           env = {e["name"]: e.get("value") for e in runner["spec"]["template"]["spec"]["containers"][0]["env"]}
@@ -539,6 +544,8 @@ jobs:
 
           render | check off || fail "default: timeseries rendered"
           render --set clickhouse.timeseries.enabled=true | check on || fail "enabled: incomplete"
+          render --set clickhouse.timeseries.enabled=true --set clickhouse.timeseries.applicationMetrics=false | grep "apps_ts" >/dev/null \
+            && fail "applicationMetrics=false: pipeline rendered"
           render --set clickhouse.timeseries.enabled=true --set opentelemetry-collector.enabled=false | check off \
             || fail "no bundled ClickHouse: timeseries rendered"
           # --reuse-values from a release without clickhouse.timeseries.

@@ -82,6 +82,8 @@ refuses every scan with node access.
 | `global.storageClass` | `""` | StorageClass for the chart's volumes |
 | `nodeAgent.enabled` | `true` | Per-node logs, traces and profiles collector |
 | `openshift.enabled` | `false` | Create the OpenShift resources |
+| `clickhouse.timeseries.enabled` | `false` | Store metrics in the bundled ClickHouse, for clusters without Prometheus |
+| `clickhouse.timeseries.applicationMetrics` | `true` | With it, also store the metrics applications send to the collector over OTLP |
 | `vmalert.enabled` | `false` | Evaluate the alert rules on the bundled ClickHouse, for clusters without Prometheus. Needs `clickhouse.timeseries.enabled`. All default rules except `HighErrorCriticalLogs`, which needs more memory than vmalert's ClickHouse user has |
 | `tests.image` | UBI 9 minimal | Image of the `helm test` pod |
 
