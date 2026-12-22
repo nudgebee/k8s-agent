@@ -110,7 +110,7 @@ Use `target: "*"` only if the operator opts into wildcard mode (ON only when `*=
 | Action | Description | Params |
 |---|---|---|
 | `get_resource` | Get one resource (or list of types) via dynamic client | `group`, `version`, `resource_type` (comma-separated allowed), `namespace`?, `name`?, `all_namespaces`? |
-| `get_resource_yaml` | Same, returned as YAML | (same) |
+| `get_resource_yaml` | Same, returned as YAML | (same), `original_keys`? (keep Kubernetes' field names, and one bare object for a single `name`: YAML that `replace_workload` accepts) |
 | `list_resource_names` | Just names + namespaces | (same as get_resource) |
 | `kubectl_command_executor` | Run kubectl with read verbs only | `command` (full kubectl line), `identity`? (`read` / `write`, split identities only) |
 

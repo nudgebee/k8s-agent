@@ -422,12 +422,15 @@ jobs:
           users = find("ConfigMap", "nudgebee-agent-clickhouse-users")
           job = find("Job", "nudgebee-agent-ch-timeseries-table")
           role = find("RoleBinding", "nudgebee-agent-collector-timeseries")
+          crole = find("ClusterRole", "nudgebee-agent-collector-kubelet-volumes")
+          crb = find("ClusterRoleBinding", "nudgebee-agent-collector-kubelet-volumes")
           col = find("ConfigMap", "nudgebee-agent-collector-timeseries")
           ts = yaml.safe_load(col["data"]["timeseries.yaml"]) if col else None
           if not want_on:
               assert ch is None or "20_timeseries.xml" not in ch["data"], "handler rendered"
               assert users is None or not any("enable_time_series_aggregate_functions" in v for v in users["data"].values()), "preview setting rendered"
               assert job is None and role is None, "Job or RoleBinding rendered"
+              assert crole is None and crb is None, "kubelet ClusterRole or binding rendered"
               assert col is None or ts == {}, ts
               for d in docs:
                   if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner":
@@ -443,6 +446,11 @@ jobs:
           for want in ("CREATE TABLE IF NOT EXISTS default.node_agent_ts ENGINE = TimeSeries", "PARTITION BY toDate(timestamp)", "INTERVAL 7 DAY", "ttl_only_drop_parts = 1"):
               assert want in script, want
           assert role["subjects"][0]["name"] == "nudgebee-agent-opentelemetry-collector", role["subjects"]
+          # Metrics applications send over OTLP go into the same table. A processor
+          # that is not defined would stop the collector from starting.
+          apps = ts["service"]["pipelines"]["metrics/apps_ts"]
+          main = yaml.safe_load(next(d for d in docs if d["kind"] == "ConfigMap" and "relay" in d.get("data", {}))["data"]["relay"])
+          assert apps["receivers"] == ["otlp"] and all(x in ts["processors"] or x in main["processors"] for x in apps["processors"]), apps
           exp = ts["exporters"]["prometheus_remote_write/clickhouse_ts"]
           assert exp["endpoint"] == "http://nudgebee-agent-clickhouse:8123/prometheus/api/v1/write", exp
           assert exp["headers"]["X-ClickHouse-User"] == "default", exp
@@ -476,7 +484,7 @@ jobs:
                           del labels[r["target_label"]]
               return labels
           keep = re.findall(r"IsMatch\(name, \"([^\"]+)\"\)", ts["processors"]["filter/node_agent_ts"]["metrics"]["metric"][0])
-          assert len(keep) == 3, keep
+          assert len(keep) == 4, keep
           def kept(name):
               return any(re.search(p, name) for p in keep)
           got = apply({"__name__": "container_resources_cpu_usage_seconds_total", "container_id": "/k8s/ns1/pod-1/app", "nb_node": "node-a"})
@@ -511,6 +519,17 @@ jobs:
           assert {"target_label": "job", "replacement": "kube-state-metrics"} in ks["relabel_configs"], ks
           for name in ("kube_pod_container_resource_requests", "kube_pod_owner", "kube_node_status_allocatable"):
               assert kept(name), name
+          # PVC usage from the kubelet, for volume rightsizing: only the three
+          # volume_stats bytes metrics, with nodes/metrics and never nodes/proxy.
+          kv = next(c for c in ts["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"] if c["job_name"] == "nudgebee-kubelet-volumes")
+          assert kv["scheme"] == "https" and kv["kubernetes_sd_configs"] == [{"role": "node"}], kv
+          assert kv["metric_relabel_configs"] == [{"source_labels": ["__name__"], "regex": "kubelet_volume_stats_(used|capacity|available)_bytes", "action": "keep"}], kv
+          for name in ("kubelet_volume_stats_used_bytes", "kubelet_volume_stats_capacity_bytes", "kubelet_volume_stats_available_bytes"):
+              assert kept(name), name
+          for name in ("kubelet_volume_stats_inodes", "kubelet_running_pods", "kubelet_volume_stats_used_bytes_total"):
+              assert not kept(name), name
+          assert crole["rules"] == [{"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]}, {"apiGroups": [""], "resources": ["nodes/metrics"], "verbs": ["get"]}, {"apiGroups": [""], "resources": ["pods", "namespaces"], "verbs": ["get", "list", "watch"]}, {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get", "list", "watch"]}], crole["rules"]
+          assert crb["subjects"][0]["name"] == "nudgebee-agent-opentelemetry-collector", crb["subjects"]
           runner = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "nudgebee-agent-runner")
           env = {e["name"]: e.get("value") for e in runner["spec"]["template"]["spec"]["containers"][0]["env"]}
           assert env.get("KUBE_STATE_METRICS_ENABLED") == "true", env.get("KUBE_STATE_METRICS_ENABLED")
@@ -525,6 +544,8 @@ jobs:
 
           render | check off || fail "default: timeseries rendered"
           render --set clickhouse.timeseries.enabled=true | check on || fail "enabled: incomplete"
+          render --set clickhouse.timeseries.enabled=true --set clickhouse.timeseries.applicationMetrics=false | grep "apps_ts" >/dev/null \
+            && fail "applicationMetrics=false: pipeline rendered"
           render --set clickhouse.timeseries.enabled=true --set opentelemetry-collector.enabled=false | check off \
             || fail "no bundled ClickHouse: timeseries rendered"
           # --reuse-values from a release without clickhouse.timeseries.
@@ -566,6 +587,18 @@ jobs:
           [ "$(cluster --set clickhouse.timeseries.clusterName=prod-eu \
                  --set 'runner.additional_env_vars[0].name=TIMESERIES_CLUSTER' --set 'runner.additional_env_vars[0].value=mine')" = "prod-eu mine" ] \
             || fail "own TIMESERIES_CLUSTER: doubled or overridden"
+          # The kubelet scrape skips certificate verification by default (most
+          # kubelets serve a self-signed certificate); set false, it verifies
+          # with the service account's CA and does not skip.
+          kubelet_tls() { render --set clickhouse.timeseries.enabled=true "$@" | python3 -c '
+          import sys, yaml, json
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          col = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "nudgebee-agent-collector-timeseries")
+          jobs = yaml.safe_load(col["data"]["timeseries.yaml"])["receivers"]["prometheus/node_agent_ts"]["config"]["scrape_configs"]
+          print(json.dumps(next(j for j in jobs if j["job_name"] == "nudgebee-kubelet-volumes")["tls_config"], sort_keys=True))'; }
+          [ "$(kubelet_tls)" = '{"insecure_skip_verify": true}' ] || fail "kubelet TLS default: $(kubelet_tls)"
+          [ "$(kubelet_tls --set clickhouse.timeseries.kubeletInsecureSkipVerify=false)" = '{"ca_file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"}' ] \
+            || fail "kubeletInsecureSkipVerify=false: $(kubelet_tls --set clickhouse.timeseries.kubeletInsecureSkipVerify=false)"
           echo 'ok: clickhouse.timeseries'
 
       # The collector exits when its clickhouse exporters cannot create their

@@ -1072,6 +1072,8 @@ clickhouse:
   #   extraVolumes, extraVolumeMounts and command.extraArgs: keep those
   #   entries when overriding the lists. Turning this on or off on a running
   #   install reaches the collector when its pod restarts;
+  # - it also writes there every metric applications send over OTLP
+  #   (applicationMetrics below);
   # - the runner serves a subset of kube-state-metrics (pod requests, limits,
   #   phase and owners, workload replicas, HPAs, node allocatable) from its
   #   informer cache at /metrics/kube-state, which only this pipeline scrapes,
@@ -1085,6 +1087,10 @@ clickhouse:
   # (the render fails while <http_handlers> is there), and the collector's own
   # metrics/node_agent_ts pipeline with its exporter and extension.
   timeseries:
+    # Also scrapes every node's kubelet (port 10250) for PVC usage, with a
+    # ClusterRole on nodes and nodes/metrics. A NetworkPolicy that blocks the
+    # collector's egress to the nodes' port 10250 leaves volume rightsizing,
+    # the storage panels and the disk forecast without data.
     enabled: false
     # The cluster label on the written metrics, which the runner's queries
     # select (TIMESERIES_CLUSTER). Empty: the kube-system namespace's UID,
@@ -1094,6 +1100,17 @@ clickhouse:
     # later: the runner selects only the new label, so data written before
     # the change (up to 7 days) drops out of queries until it expires.
     clusterName: ""
+    # Also store the metrics applications send to the collector over OTLP (ports
+    # 4317 and 4318), so charts, questions and alert rules can use them. All of
+    # them are kept: to store less, send less, and watch ClickHouse's disk and
+    # memory. Counters must be cumulative (the OTLP default).
+    applicationMetrics: true
+    # Skip verifying the kubelet's serving certificate when scraping PVC usage.
+    # Most kubelets serve a self-signed certificate that the cluster CA does
+    # not sign, and verification fails. Set false where kubelet serving
+    # certificates are signed by the cluster CA (serverTLSBootstrap): the
+    # collector then verifies them with its service account's ca.crt.
+    kubeletInsecureSkipVerify: true
   # More volumes and mounts for the ClickHouse container. Both go through tpl.
   # The reader user is no longer mounted from here: an entry named
   # nudgebee-reader-users (from values written for earlier charts) is skipped.
