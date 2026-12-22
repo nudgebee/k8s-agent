@@ -89,6 +89,12 @@ type GetParams struct {
 	// It shrinks the reply, not the list the API server sends. Opt-in: older
 	// agents ignore the key and send whole objects, so a caller must handle both.
 	Fields []string
+	// OriginalKeys makes get_resource_yaml keep Kubernetes' own field names
+	// instead of the snake_case copy, and return the bare object, not a list,
+	// when one name is asked for: YAML that can be edited and sent back to
+	// replace_workload. Opt-in: older agents ignore the key and send the
+	// snake_case list, so a caller must handle both.
+	OriginalKeys bool
 }
 
 func ParseGetParams(p map[string]any) GetParams {
@@ -116,6 +122,7 @@ func ParseGetParams(p map[string]any) GetParams {
 		// must not depend on them being blank.
 		OmitDataValues: boolParam(p, "omit_data_values"),
 		Fields:         strListParam(p, "fields"),
+		OriginalKeys:   boolParam(p, "original_keys"),
 	}
 	// Backward-compat with the legacy `kind`-based contract (and the UI built
 	// on it): callers that address a resource by `kind` ("Deployment") instead
