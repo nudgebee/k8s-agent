@@ -403,3 +403,17 @@ func TestQuoteIdent(t *testing.T) {
 		}
 	}
 }
+
+func TestQuoteString(t *testing.T) {
+	for in, want := range map[string]string{
+		"":         `''`,
+		"web":      `'web'`,
+		`it's`:     `'it\'s'`,
+		`a\`:       `'a\\'`,
+		`a\' OR 1`: `'a\\\' OR 1'`,
+	} {
+		if got := QuoteString(in); got != want {
+			t.Errorf("QuoteString(%q) = %s; want %s", in, got, want)
+		}
+	}
+}

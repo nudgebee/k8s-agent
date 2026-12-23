@@ -587,11 +587,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	}
 	// query_data runs SQL the backend sends, LLM-written log queries included, so
 	// it goes through the read-only user with query limits when the chart
-	// provides one. Schema changes, the trace enricher and the service map keep
-	// the admin client. The reader's queries past its concurrency cap wait here
-	// for a free slot rather than being refused by ClickHouse. A query that has
-	// waited readerQueueWait gives up, so a queue that isn't moving doesn't hold
-	// its action's dispatcher slot for the whole task timeout.
+	// provides one, and so does the trace enricher. Schema changes and the
+	// service map keep the admin client. The reader's queries past its
+	// concurrency cap wait here for a free slot rather than being refused by
+	// ClickHouse. A query that has waited readerQueueWait gives up, so a queue
+	// that isn't moving doesn't hold its action's dispatcher slot for the whole
+	// task timeout.
 	queryCh := ch
 	if ch != nil && cfg.ClickHouseReaderUser != "" {
 		queryCh = chclient.New(chclient.Config{
@@ -626,10 +627,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	smSvc.StartSummary(ctx)
 	logger.Info("service map source", "source", string(smSource), "clickhouse", ch != nil)
 
-	// api_traces_enricher_v2: OTel traces query against the same ClickHouse.
+	// api_traces_enricher_v2: OTel traces query against the same ClickHouse, as
+	// the same user as query_data: it only reads.
 	// Same registration semantics as query_data — register unconditionally so
 	// callers see an empty result instead of "auth rejected" when CH is off.
-	tracesEnr := enrichers.NewAPITracesEnricher(ch, cfg.AccountID)
+	tracesEnr := enrichers.NewAPITracesEnricher(queryCh, cfg.AccountID)
 	handlers["api_traces_enricher_v2"] = tracesEnr.Handler()
 	lightActions["api_traces_enricher_v2"] = struct{}{}
 

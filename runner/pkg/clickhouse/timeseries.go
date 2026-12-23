@@ -211,9 +211,7 @@ func labelColumn(label string) string {
 }
 
 // quote renders s as a ClickHouse string literal.
-func quote(s string) string {
-	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
-}
+func quote(s string) string { return QuoteString(s) }
 
 // ParseSelector parses a Prometheus series selector: `metric`,
 // `metric{label="v", ...}`, or `{...}`, with =, !=, =~ and !~ matchers and

@@ -3,6 +3,7 @@ package enrichers
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,6 +110,51 @@ func TestApiTraces_TraceIDFastPath(t *testing.T) {
 	}
 	if !strings.Contains(seenBody, "TraceId = 'deadbeefdeadbeefdeadbeefdeadbeef'") {
 		t.Errorf("traceparent not unwrapped: %s", seenBody)
+	}
+}
+
+// Values from the request stay inside their string literals: ClickHouse reads
+// a backslash as an escape, so it has to be escaped along with the quote.
+func TestApiTraces_QuotesValues(t *testing.T) {
+	const (
+		value  = `x\' OR 1=1 --`
+		quoted = `'x\\\' OR 1=1 --'`
+	)
+	workload := func(over map[string]any) map[string]any {
+		p := map[string]any{"destination_workload_name": "web", "destination_workload_namespace": "shop"}
+		for k, v := range over {
+			p[k] = v
+		}
+		return p
+	}
+	for name, c := range map[string]struct {
+		params map[string]any
+		want   []string
+	}{
+		"trace_id":    {map[string]any{"trace_id": value}, []string{"TraceId = " + quoted + " ORDER BY"}},
+		"name":        {workload(map[string]any{"destination_workload_name": value}), []string{" = " + quoted + " AND "}},
+		"namespace":   {workload(map[string]any{"destination_workload_namespace": value}), []string{" = " + quoted + ")"}},
+		"status_code": {workload(map[string]any{"status_code": []any{"Error", value}}), []string{"StatusCode in ('Error'," + quoted + ")"}},
+	} {
+		var sql string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			sql = string(b)
+			_, _ = w.Write([]byte(`{"meta":[{"name":"TraceId","type":"String"}],"data":[]}`))
+		}))
+		ch := clickhouse.New(clickhouse.Config{Host: strings.TrimPrefix(srv.URL, "http://")})
+		if _, err := NewAPITracesEnricher(ch, "acc-1").Handler()(context.Background(), c.params); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		srv.Close()
+		for _, want := range c.want {
+			if !strings.Contains(sql, want) {
+				t.Errorf("%s: query lacks %s\n%s", name, want, sql)
+			}
+		}
+		if rest := strings.ReplaceAll(sql, quoted, ""); strings.Contains(rest, "OR 1=1") {
+			t.Errorf("%s: the value appears outside its literal\n%s", name, sql)
+		}
 	}
 }
 

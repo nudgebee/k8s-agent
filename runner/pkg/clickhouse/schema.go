@@ -300,6 +300,13 @@ func escapeLiteral(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s)
 }
 
+// QuoteString renders s as a ClickHouse string literal, quotes included. Use
+// it for every value that goes into SQL text: ClickHouse reads a backslash in
+// a literal as an escape, so doubling the quotes alone is not enough.
+func QuoteString(s string) string {
+	return "'" + escapeLiteral(s) + "'"
+}
+
 // quoteIdent backtick-quotes a database or table name for the identifier
 // position in DDL. Distinct from escapeLiteral: the same name is a quoted
 // identifier in `ALTER TABLE db.table` but a string literal in a system.columns

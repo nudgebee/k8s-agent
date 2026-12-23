@@ -112,9 +112,7 @@ func sqlList(values []string) string {
 }
 
 // sqlString quotes s as a ClickHouse string literal.
-func sqlString(s string) string {
-	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
-}
+func sqlString(s string) string { return chclient.QuoteString(s) }
 
 func ident(s string) string {
 	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
