@@ -292,6 +292,9 @@ func TestHandleRevertWorkload_Deployment(t *testing.T) {
 	if r["message"] != "Deployment/shop/web reverted (2 fields)" {
 		t.Errorf("message = %v", r["message"])
 	}
+	if r["success"] != true {
+		t.Errorf("success = %v; want true (#48796)", r["success"])
+	}
 	updated := r["updated"].(map[string]any)
 	if got := annotations(updated)["rollme"]; got != "zde7X" {
 		t.Errorf("rollme = %v; want zde7X", got)

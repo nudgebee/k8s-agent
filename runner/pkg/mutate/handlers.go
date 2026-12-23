@@ -236,7 +236,7 @@ func parseLegacyAlertRuleParams(p map[string]any) LegacyAlertRuleParams {
 // `kind` / `name` / `namespace` come from explicit params (the legacy
 // implementation reads them from the trigger event; for an RPC-style
 // invocation they have to be passed in). The success response carries
-// the updated object plus a `message` formatted as
+// success: true (the app reads it, #48796), the updated object plus a `message` formatted as
 // `<Kind>/<ns>/<name> updated` markdown so callers that key off the
 // message string don't need to special-case.
 func handleReplaceWorkload(ctx context.Context, m *Mutator, p map[string]any) (any, error) {
@@ -269,6 +269,7 @@ func handleReplaceWorkload(ctx context.Context, m *Mutator, p map[string]any) (a
 		loc = namespace + "/" + name
 	}
 	return map[string]any{
+		"success": true,
 		"updated": updated,
 		"message": fmt.Sprintf("%s/%s updated", kind, loc),
 	}, nil
@@ -332,6 +333,7 @@ func handleCreateWorkload(ctx context.Context, m *Mutator, p map[string]any) (an
 		loc = namespace + "/" + name
 	}
 	return map[string]any{
+		"success": true,
 		"created": created,
 		"message": fmt.Sprintf("%s/%s created", kind, loc),
 	}, nil

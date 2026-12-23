@@ -112,6 +112,7 @@ func (m *Mutator) RevertWorkload(ctx context.Context, kind, namespace, name stri
 		loc = namespace + "/" + name
 	}
 	return map[string]any{
+		"success":        true,
 		"updated":        updated.UnstructuredContent(),
 		"reverted_paths": paths,
 		"message":        fmt.Sprintf("%s/%s reverted (%s)", canonical, loc, pluralFields(len(entries))),
