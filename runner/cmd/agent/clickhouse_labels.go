@@ -343,11 +343,17 @@ func (l *clickhouseLabels) rawLabelNamesHandler(next dispatch.Handler) dispatch.
 }
 
 // actionParams turns a label action's params into the Prometheus API's.
+// Times and the limit may come as strings or JSON numbers.
 func actionParams(p map[string]any) url.Values {
 	params := url.Values{"match[]": paramStrings(p, "match[]")}
 	for _, k := range []string{"start", "end", "limit"} {
-		if v, _ := p[k].(string); v != "" {
-			params.Set(k, v)
+		switch v := p[k].(type) {
+		case string:
+			if v != "" {
+				params.Set(k, v)
+			}
+		case float64:
+			params.Set(k, strconv.FormatFloat(v, 'f', -1, 64))
 		}
 	}
 	return params

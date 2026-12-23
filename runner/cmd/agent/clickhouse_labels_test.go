@@ -295,6 +295,23 @@ func TestRawLabelNamesHandler(t *testing.T) {
 	}
 }
 
+// JSON numbers arrive as float64; dropping them would silently widen the
+// window and lift the limit.
+func TestActionParamsNumbers(t *testing.T) {
+	var p map[string]any
+	if err := json.Unmarshal([]byte(`{"start":1700000000,"end":1700003600.5,"limit":3,"match[]":"m"}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	got := actionParams(p)
+	want := url.Values{"start": {"1700000000"}, "end": {"1700003600.5"}, "limit": {"3"}, "match[]": {"m"}}
+	if got.Encode() != want.Encode() {
+		t.Errorf("params = %v, want %v", got, want)
+	}
+	if got := actionParams(map[string]any{"start": "", "limit": true}); got.Has("start") || got.Has("limit") {
+		t.Errorf("empty or wrong-typed params were kept: %v", got)
+	}
+}
+
 func TestParsePromTime(t *testing.T) {
 	for in, want := range map[string]time.Time{
 		"":                     {},
