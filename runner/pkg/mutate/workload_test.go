@@ -306,6 +306,10 @@ func TestHandleReplaceWorkload_PerKindFieldShape(t *testing.T) {
 	if msg != "Deployment/shop/web updated" {
 		t.Errorf("message = %q; want 'Deployment/shop/web updated'", msg)
 	}
+	// The app reads success: true as "saved"; without it a good save shows "is failed" (#48796).
+	if r["success"] != true {
+		t.Errorf("success = %v; want true", r["success"])
+	}
 }
 
 func TestHandleReplaceWorkload_BodyFieldShape(t *testing.T) {
@@ -563,8 +567,12 @@ func TestHandleCreateWorkload_PerKindBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, _ := got.(map[string]any); r["created"] == nil {
+	r, _ := got.(map[string]any)
+	if r["created"] == nil {
 		t.Errorf("response missing created object: %v", got)
+	}
+	if r["success"] != true {
+		t.Errorf("success = %v; want true (#48796)", r["success"])
 	}
 }
 
