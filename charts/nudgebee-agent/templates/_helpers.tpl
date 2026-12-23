@@ -520,6 +520,19 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     - name: CLICKHOUSE_STATEFULSET
       value: {{ printf "%s-shard0" (include "nudgebee-agent.clickhouse.servicename" .) | quote }}
     {{- end }}
+    {{- /*
+    The runner keeps an hourly label projection on the bundled ClickHouse's logs
+    table, so a log label's values (the Logs page pickers) are read from a summary
+    instead of every log line (runner/pkg/clickhouse/projection.go). Only on the
+    ClickHouse this chart runs: not when an operator points CLICKHOUSE_HOST
+    elsewhere. There is no value for it: CLICKHOUSE_LOGS_LABEL_PROJECTION="false"
+    in runner.additional_env_vars (set it with --set-string) replaces this one,
+    and the runner then drops the projection.
+    */}}
+    {{- if and .Values.clickhouse.enabled (not (has "CLICKHOUSE_HOST" $envVarNames)) (not (has "CLICKHOUSE_LOGS_LABEL_PROJECTION" $envVarNames)) }}
+    - name: CLICKHOUSE_LOGS_LABEL_PROJECTION
+      value: "true"
+    {{- end }}
     {{- /* Reported as clickhouseLogsCollected; set only by the switch. */}}
     {{- if eq $logsCollection "node-agent" }}
     - name: CLICKHOUSE_LOGS_COLLECTED

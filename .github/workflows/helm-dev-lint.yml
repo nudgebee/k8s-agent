@@ -288,7 +288,7 @@ jobs:
               echo "helm template $*: render failed"
               exit 1
             fi
-            actual="$(printf '%s\n' "$rendered" | grep -A1 'name: CLICKHOUSE_LOGS_' | grep -v '^--$' | tr -d ' ' | paste -sd' ' -)"
+            actual="$(printf '%s\n' "$rendered" | grep -A1 -E 'name: CLICKHOUSE_LOGS_(DATABASE|TABLE)$' | grep -v '^--$' | tr -d ' ' | paste -sd' ' -)"
             if [ "$actual" != "$expected" ]; then
               echo "helm template $*: expected [$expected], got [$actual]"
               exit 1
@@ -807,6 +807,31 @@ jobs:
             | grep -A1 'name: CLICKHOUSE_STATEFULSET' | grep -q 'value: "nudgebee-agent-clickhouse-shard0"' \
             || { echo 'CLICKHOUSE_STATEFULSET does not name the ClickHouse StatefulSet'; exit 1; }
           echo 'ok: the ClickHouse disk alerts come from the PrometheusRule or the runner, never both'
+
+      # The runner keeps the log label projection only on the ClickHouse this chart
+      # runs, and an operator's own CLICKHOUSE_LOGS_LABEL_PROJECTION replaces the
+      # chart's (runner/pkg/clickhouse/projection.go). There is no chart value, so
+      # a release upgraded with --reuse-values renders the default too.
+      - name: Assert the runner manages the log label projection only on the bundled ClickHouse
+        run: |
+          assert() { # <expected name/value pairs> <helm-args...>
+            expected="$1"; shift
+            if ! rendered="$(helm template nudgebee-agent charts/nudgebee-agent --namespace nudgebee-agent "$@")"; then
+              echo "helm template $*: render failed"
+              exit 1
+            fi
+            actual="$(printf '%s\n' "$rendered" | grep -A1 'name: CLICKHOUSE_LOGS_LABEL_PROJECTION' | grep -v '^--$' | tr -d ' ' | paste -sd' ' -)"
+            if [ "$actual" != "$expected" ]; then
+              echo "helm template $*: expected [$expected], got [$actual]"
+              exit 1
+            fi
+          }
+          assert '-name:CLICKHOUSE_LOGS_LABEL_PROJECTION value:"true"'
+          assert '' --set 'runner.additional_env_vars[0].name=CLICKHOUSE_HOST' --set 'runner.additional_env_vars[0].value=ch.example'
+          assert '' --set opentelemetry-collector.enabled=false
+          assert '-name:CLICKHOUSE_LOGS_LABEL_PROJECTION value:"false"' \
+            --set 'runner.additional_env_vars[0].name=CLICKHOUSE_LOGS_LABEL_PROJECTION' --set-string 'runner.additional_env_vars[0].value=false'
+          echo 'ok: CLICKHOUSE_LOGS_LABEL_PROJECTION is "true" on the bundled ClickHouse only, and an operator value replaces it'
 
       # The bundled ClickHouse replaced the Bitnami subchart in place: an upgrade
       # updates the same StatefulSet, and its pod mounts the existing volume.

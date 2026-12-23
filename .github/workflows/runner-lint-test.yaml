@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [main]
-    paths: ['runner/**']
+    # values.yaml: the clickhouse-planner job runs the ClickHouse image it ships.
+    paths: ['runner/**', 'charts/nudgebee-agent/values.yaml', '.github/workflows/runner-lint-test.yaml']
   # merge_group takes no path filter, so this runs for every queue entry: the
   # Go suite is tested against the merged result, not just the PR's base.
   merge_group:
   push:
     branches: [main]
-    paths: ['runner/**']
+    paths: ['runner/**', 'charts/nudgebee-agent/values.yaml', '.github/workflows/runner-lint-test.yaml']
 
 permissions:
   contents: read
@@ -75,3 +76,43 @@ jobs:
           name: coverage
           path: runner/coverage.out
           retention-days: 7
+
+  # The label projection the runner keeps on the logs table only helps while
+  # ClickHouse chooses it for api-server's label-values SQL, and that choice
+  # depends on the projection, the SQL and the ClickHouse version
+  # (pkg/clickhouse/projection.go). This runs the image the chart ships, so a
+  # projection change or an image bump that loses it fails here.
+  clickhouse-planner:
+    name: Log label projection on the chart's ClickHouse
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: runner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v6
+        with:
+          go-version: '1.26.x'
+          cache: true
+          cache-dependency-path: runner/go.sum
+
+      - name: Start the chart's ClickHouse
+        run: |
+          image="$(yq '.clickhouse.image.registry + "/" + .clickhouse.image.repository + ":" + .clickhouse.image.tag' ../charts/nudgebee-agent/values.yaml)"
+          echo "image: $image"
+          docker run -d --name clickhouse -e CLICKHOUSE_PASSWORD=clickhouse -p 8123:8123 "$image"
+          for _ in $(seq 1 90); do
+            curl -sf http://localhost:8123/ping >/dev/null && exit 0
+            sleep 1
+          done
+          docker logs clickhouse
+          exit 1
+
+      - name: Planner test
+        env:
+          CLICKHOUSE_TEST_URL: http://localhost:8123
+          CLICKHOUSE_TEST_USER: default
+          CLICKHOUSE_TEST_PASSWORD: clickhouse
+        run: go test -count=1 -run '_CH$' -v ./pkg/clickhouse/

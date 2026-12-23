@@ -491,6 +491,22 @@ func TestFromEnv_ClickHouseLogsCollected(t *testing.T) {
 	}
 }
 
+// Passed through as set: clickhouse.ParseLogLabelProjection decides what it means.
+func TestFromEnv_ClickHouseLogsLabelProjection(t *testing.T) {
+	t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
+	t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
+	for _, v := range []string{"", "true", "false", "off"} {
+		t.Setenv("CLICKHOUSE_LOGS_LABEL_PROJECTION", v)
+		c, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ClickHouseLogsLabelProjection != v {
+			t.Errorf("ClickHouseLogsLabelProjection = %q with CLICKHOUSE_LOGS_LABEL_PROJECTION=%q", c.ClickHouseLogsLabelProjection, v)
+		}
+	}
+}
+
 func TestFromEnv_K8sWatchScope(t *testing.T) {
 	t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
 	t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
