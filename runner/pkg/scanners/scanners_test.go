@@ -545,6 +545,89 @@ func TestWaitForJob_Unschedulable(t *testing.T) {
 	}
 }
 
+// Admission refusing the pod (an OpenShift SCC, Pod Security, a webhook) leaves
+// the Job with no pod and no condition, so it must be surfaced through the Job
+// controller's FailedCreate event once the grace has passed.
+func TestWaitForJob_PodNeverCreated(t *testing.T) {
+	const refused = `pods "j-adm-" is forbidden: unable to validate against any security context constraint: [provider restricted-v2: .containers[0].runAsUser: Invalid value: 0: must be in the ranges: [1000730000, 1000739999]]`
+	cases := []struct {
+		name    string
+		age     time.Duration
+		suspend bool
+		pod     bool
+		event   bool
+		status  string
+		reason  string
+	}{
+		{name: "refused, past grace", age: noPodGrace + time.Minute, event: true, status: "Failed", reason: "pod not created: " + refused},
+		{name: "refused, within grace", age: time.Minute, event: true, status: "Running"},
+		{name: "no pod and no event, past grace", age: noPodGrace + time.Minute, status: "Failed", reason: "no pod created for the Job in 2m0s"},
+		{name: "suspended, created long ago", age: noPodGrace + time.Minute, suspend: true, event: true, status: "Running"},
+		{name: "has a pod", age: noPodGrace + time.Minute, pod: true, event: true, status: "Running"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cs := fake.NewClientset()
+			created := metav1.NewTime(time.Now().Add(-tc.age))
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "j-adm", Namespace: "default", CreationTimestamp: created},
+				Spec:       batchv1.JobSpec{Suspend: ptr.To(tc.suspend)},
+			}
+			// The Job controller sets startTime when it starts a Job and clears it
+			// while the Job is suspended, so a suspended Job, however old, has none.
+			if !tc.suspend {
+				job.Status.StartTime = &created
+			}
+			_, _ = cs.BatchV1().Jobs("default").Create(ctx, job, metav1.CreateOptions{})
+			if tc.pod {
+				_, _ = cs.CoreV1().Pods("default").Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name: "j-adm-abc", Namespace: "default", Labels: map[string]string{jobNameSelectorLabel: "j-adm"},
+				}}, metav1.CreateOptions{})
+			}
+			if tc.event {
+				for i, msg := range []string{"an older refusal", refused} {
+					_, _ = cs.CoreV1().Events("default").Create(ctx, &corev1.Event{
+						ObjectMeta:     metav1.ObjectMeta{Name: "j-adm." + string(rune('a'+i)), Namespace: "default"},
+						InvolvedObject: corev1.ObjectReference{Kind: "Job", Name: "j-adm", Namespace: "default"},
+						Reason:         "FailedCreate",
+						Message:        msg,
+						LastTimestamp:  metav1.NewTime(created.Add(time.Duration(i+1) * time.Second)),
+					}, metav1.CreateOptions{})
+				}
+				// A newer refusal for a Pod with the Job's name must not be reported.
+				_, _ = cs.CoreV1().Events("default").Create(ctx, &corev1.Event{
+					ObjectMeta:     metav1.ObjectMeta{Name: "j-adm.pod", Namespace: "default"},
+					InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "j-adm", Namespace: "default"},
+					Reason:         "FailedCreate",
+					Message:        "a pod's event",
+					LastTimestamp:  metav1.NewTime(time.Now()),
+				}, metav1.CreateOptions{})
+				// Another Job's refusal must not be reported for this one.
+				_, _ = cs.CoreV1().Events("default").Create(ctx, &corev1.Event{
+					ObjectMeta:     metav1.ObjectMeta{Name: "other.a", Namespace: "default"},
+					InvolvedObject: corev1.ObjectReference{Kind: "Job", Name: "other", Namespace: "default"},
+					Reason:         "FailedCreate",
+					Message:        "someone else's",
+					LastTimestamp:  metav1.NewTime(time.Now()),
+				}, metav1.CreateOptions{})
+			}
+			r := NewRunner(cs, "default", "")
+			out, err := r.handleWaitForJob(ctx, map[string]any{"job_name": "j-adm"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := out.(map[string]any)
+			if resp["status"] != tc.status {
+				t.Fatalf("status = %v; want %s", resp["status"], tc.status)
+			}
+			if resp["failure_reason"] != tc.reason {
+				t.Errorf("failure_reason = %q; want %q", resp["failure_reason"], tc.reason)
+			}
+		})
+	}
+}
+
 func TestWaitForJob_NotFound(t *testing.T) {
 	cs := fake.NewClientset()
 	r := NewRunner(cs, "default", "")
