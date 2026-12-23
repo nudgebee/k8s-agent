@@ -4,9 +4,8 @@ the bundled ClickHouse's Prometheus API (clickhouse.timeseries) and posts what
 fires to the runner's /api/v2/alerts. There is no Alertmanager.
 
 It queries as the ClickHouse user nudgebee_vmalert
-(clickhouse-vmalert-users.yaml), whose limits are vmalert.clickhouse, with the
-admin user's password. The limits protect ClickHouse from load; they do not
-isolate vmalert, which mounts that password.
+(clickhouse-vmalert-users.yaml), whose limits are vmalert.clickhouse, and mounts
+that user's password (nudgebee-agent.clickhouse.userSecretKey).
 
 Rules come from two ConfigMaps, each mounted as a rule file:
   <release>.rules            the default rules (rendered here)
@@ -149,7 +148,7 @@ spec:
           secret:
             secretName: {{ include "nudgebee-agent.clickhouse.secretName" . }}
             items:
-              - key: {{ include "nudgebee-agent.clickhouse.secretKey" . }}
+              - key: {{ include "nudgebee-agent.clickhouse.userSecretKey" (list . "vmalert") }}
                 path: password
       {{- with .Values.vmalert.nodeSelector }}
       nodeSelector:

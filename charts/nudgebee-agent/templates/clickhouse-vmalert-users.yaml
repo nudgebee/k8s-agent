@@ -7,8 +7,10 @@ need, and a query can lower them but not raise them. The Prometheus query API
 needs readonly=2 and CREATE TEMPORARY TABLE (it stages data in temporary
 tables); with readonly=1 it refuses every query. Neither lets it write a table.
 
-These limits protect ClickHouse from load, not from a compromised vmalert pod:
-the user shares the admin password, which vmalert mounts.
+vmalert mounts only this user's password (clickhouse.auth.perUserPasswords), so
+its pod can't log in as the admin user. With perUserPasswords off, or an
+existingSecret without a key for vmalert, the user shares the admin password and
+the limits protect ClickHouse from load only.
 
 Kept out of clickhouse-configmap.yaml, which is hashed into the StatefulSet's
 pod template: the StatefulSet always lists this ConfigMap as an optional
@@ -48,7 +50,11 @@ data:
       </profiles>
       <users>
         <nudgebee_vmalert>
-          <password from_env="CLICKHOUSE_ADMIN_PASSWORD"/>
+          <!-- optional: without the variable the user has no password element,
+               which ClickHouse refuses, keeping the users it has. Otherwise the
+               password would be empty. A pod from an earlier chart lacks the
+               variable until the upgrade restarts it. -->
+          <password from_env="CLICKHOUSE_VMALERT_PASSWORD" optional="true"/>
           <profile>nudgebee_vmalert</profile>
           <quota>default</quota>
           <grants>

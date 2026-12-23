@@ -600,7 +600,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			Host:          cfg.ClickHouseHost,
 			Port:          cfg.ClickHousePort,
 			User:          cfg.ClickHouseReaderUser,
-			Password:      cfg.ClickHousePassword,
+			Password:      cfg.ClickHouseReaderPassword,
 			Database:      cfg.ClickHouseDB,
 			SSLEnabled:    cfg.ClickHouseSSL,
 			MaxConcurrent: cfg.ClickHouseReaderMaxConcurrentQueries,

@@ -417,6 +417,18 @@ func TestFromEnv_ClickHouseReaderUser(t *testing.T) {
 	if c.ClickHouseReaderUser != "nudgebee_reader" {
 		t.Errorf("ClickHouseReaderUser = %q; want nudgebee_reader", c.ClickHouseReaderUser)
 	}
+	// Charts from before CLICKHOUSE_READER_PASSWORD give both users one password.
+	t.Setenv("CLICKHOUSE_PASSWORD", "admin")
+	for env, want := range map[string]string{"": "admin", "own": "own"} {
+		t.Setenv("CLICKHOUSE_READER_PASSWORD", env)
+		if c, err = FromEnv(); err != nil {
+			t.Fatal(err)
+		}
+		if c.ClickHouseReaderPassword != want || c.ClickHousePassword != "admin" {
+			t.Errorf("CLICKHOUSE_READER_PASSWORD=%q: reader password %q, admin password %q; want %q, admin",
+				env, c.ClickHouseReaderPassword, c.ClickHousePassword, want)
+		}
+	}
 	if c.ClickHouseReaderMaxConcurrentQueries != 0 {
 		t.Errorf("ClickHouseReaderMaxConcurrentQueries = %d with CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES unset", c.ClickHouseReaderMaxConcurrentQueries)
 	}

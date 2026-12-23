@@ -440,6 +440,13 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     {{- if and (include "nudgebee-agent.clickhouseReader" .) (not (has "CLICKHOUSE_HOST" $envVarNames)) (not (has "CLICKHOUSE_READER_USER" $envVarNames)) }}
     - name: CLICKHOUSE_READER_USER
       value: nudgebee_reader
+    {{- if not (has "CLICKHOUSE_READER_PASSWORD" $envVarNames) }}
+    - name: CLICKHOUSE_READER_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: {{ include "nudgebee-agent.clickhouse.secretName" . }}
+          key: {{ include "nudgebee-agent.clickhouse.userSecretKey" (list . "reader") }}
+    {{- end }}
     {{- with .Values.clickhouse.reader.maxConcurrentQueries }}
     {{- if not (has "CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES" $envVarNames) }}
     - name: CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES
@@ -761,6 +768,30 @@ clickhouse.auth.existingSecret / existingSecretKey when set, else the chart's ow
 {{- else -}}
 admin-password
 {{- end -}}
+{{- end -}}
+
+{{/*
+The key in that Secret with the password of a limited ClickHouse user. Takes
+(list <root> <user>), user being "reader" or "vmalert". It is the admin
+password's key, as in earlier charts, when:
+- clickhouse.auth.perUserPasswords is off, or missing because --reuse-values
+  kept the values (and so the runner image, which knows only the shared
+  password) of an earlier chart;
+- clickhouse.auth.existingSecret is set without a key for the user.
+*/}}
+{{- define "nudgebee-agent.clickhouse.userSecretKey" -}}
+{{- $root := index . 0 -}}
+{{- $user := index . 1 -}}
+{{- $auth := default (dict) $root.Values.clickhouse.auth -}}
+{{- $key := "" -}}
+{{- if get $auth "perUserPasswords" -}}
+{{- if get $auth "existingSecret" -}}
+{{- $key = get $auth (printf "existingSecret%sKey" (title $user)) -}}
+{{- else -}}
+{{- $key = printf "%s-password" $user -}}
+{{- end -}}
+{{- end -}}
+{{- default (include "nudgebee-agent.clickhouse.secretKey" $root) $key -}}
 {{- end -}}
 
 {{/*
