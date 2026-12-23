@@ -99,8 +99,8 @@ func buildTracesPayload(ctx context.Context, ch *clickhouse.Client, params map[s
 
 	var query string
 	if traceID != "" {
-		query = "SELECT * FROM otel_traces WHERE TraceId = '" + escapeSQL(extractTraceID(traceID)) +
-			"' ORDER BY " + orderBy + " LIMIT " + strconv.Itoa(maxTraces)
+		query = "SELECT * FROM otel_traces WHERE TraceId = " + clickhouse.QuoteString(extractTraceID(traceID)) +
+			" ORDER BY " + orderBy + " LIMIT " + strconv.Itoa(maxTraces)
 	} else {
 		// Default to the non-materialized path used when trace_provider_config
 		// is missing or hasMaterializedColumn=false. It's the safer general case.
@@ -108,25 +108,24 @@ func buildTracesPayload(ctx context.Context, ch *clickhouse.Client, params map[s
 		dstNsExpr := connectedNamespaceExpr("destination")
 		srcNameExpr := connectedWorkloadExpr("source")
 		srcNsExpr := connectedNamespaceExpr("source")
-		nameSet := "('" + escapeSQL(dstName) + "')"
-		nsSet := "('" + escapeSQL(dstNs) + "')"
+		name, ns := clickhouse.QuoteString(dstName), clickhouse.QuoteString(dstNs)
 		statusFilter := ""
 		if len(statusCodes) > 0 {
 			parts := make([]string, 0, len(statusCodes))
 			for _, c := range statusCodes {
-				parts = append(parts, "'"+escapeSQL(c)+"'")
+				parts = append(parts, clickhouse.QuoteString(c))
 			}
 			statusFilter = " AND StatusCode in (" + strings.Join(parts, ",") + ")"
 		}
 		query = fmt.Sprintf(`SELECT * FROM otel_traces
-WHERE ((Timestamp >= parseDateTimeBestEffort('%s')) AND (Timestamp <= parseDateTimeBestEffort('%s')))
-AND ((%s in %s AND %s in %s)
-     OR (%s = '%s' AND %s = '%s'))
+WHERE ((Timestamp >= parseDateTimeBestEffort(%s)) AND (Timestamp <= parseDateTimeBestEffort(%s)))
+AND ((%s = %s AND %s = %s)
+     OR (%s = %s AND %s = %s))
 %s
 ORDER BY %s LIMIT %d`,
-			escapeSQL(rStart), escapeSQL(rEnd),
-			dstNameExpr, nameSet, dstNsExpr, nsSet,
-			srcNameExpr, escapeSQL(dstName), srcNsExpr, escapeSQL(dstNs),
+			clickhouse.QuoteString(rStart), clickhouse.QuoteString(rEnd),
+			dstNameExpr, name, dstNsExpr, ns,
+			srcNameExpr, name, srcNsExpr, ns,
 			statusFilter, orderBy, maxTraces)
 	}
 
@@ -236,11 +235,4 @@ func isSafeOrderBy(s string) bool {
 		}
 	}
 	return true
-}
-
-// escapeSQL is a single-quote escape for ClickHouse — the binary protocol
-// has parameterized queries, but the HTTP path we use doesn't accept binds,
-// so we string-escape. ClickHouse uses `”` to quote a single quote.
-func escapeSQL(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
 }
