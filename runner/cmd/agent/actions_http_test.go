@@ -48,5 +48,12 @@ func TestActionsEndpoint(t *testing.T) {
 		if rec := do(http.MethodPost, "{"); rec.Code != http.StatusBadRequest {
 			t.Errorf("bad JSON: %d, want 400", rec.Code)
 		}
+		big := `{"action_name":"` + strings.Repeat("x", 1<<20) + `"}`
+		if rec := do(http.MethodPost, big); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("body over 1 MiB: %d, want 413", rec.Code)
+		}
+		if len(got) != 1 {
+			t.Errorf("refused requests ran an action: %d dispatched, want 1", len(got))
+		}
 	}
 }
