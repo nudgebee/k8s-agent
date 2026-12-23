@@ -58,6 +58,28 @@ func (c *Client) TimeSeriesLabelValues(ctx context.Context, q LabelValuesQuery) 
 	if err != nil {
 		return nil, err
 	}
+	return c.firstColumn(ctx, sql)
+}
+
+// TimeSeriesLabelNames returns the distinct label names of the series q
+// selects, sorted, as Prometheus's /api/v1/labels does. q.Label is ignored.
+//
+// ClickHouse's own handler for that endpoint loads the whole label map of
+// every series into memory. This query reads only the maps' keys and keeps
+// one copy of each.
+func (c *Client) TimeSeriesLabelNames(ctx context.Context, q LabelValuesQuery) ([]string, error) {
+	if c == nil {
+		return nil, errors.New("clickhouse: not configured")
+	}
+	sql, err := q.NamesSQL()
+	if err != nil {
+		return nil, err
+	}
+	return c.firstColumn(ctx, sql)
+}
+
+// firstColumn runs sql and returns its first column's strings.
+func (c *Client) firstColumn(ctx context.Context, sql string) ([]string, error) {
 	res, err := c.Query(ctx, sql, nil)
 	if err != nil {
 		return nil, err
@@ -77,18 +99,29 @@ func (c *Client) TimeSeriesLabelValues(ctx context.Context, q LabelValuesQuery) 
 	return out, nil
 }
 
-// SQL renders the query. Every value from the request goes into a quoted
-// string literal; the table and label names are checked against their
-// grammar first.
+// SQL renders the label-values query. Every value from the request goes into
+// a quoted string literal; the table and label names are checked against
+// their grammar first.
 func (q LabelValuesQuery) SQL() (string, error) {
-	if !tableNameRe.MatchString(q.Table) {
-		return "", fmt.Errorf("invalid table name %q", q.Table)
-	}
 	if q.Label != "__name__" && !labelNameRe.MatchString(q.Label) {
 		return "", fmt.Errorf("invalid label name %q", q.Label)
 	}
 	col := labelColumn(q.Label)
-	where := []string{col + " != ''"}
+	return q.render("DISTINCT "+col, col+" != ''")
+}
+
+// NamesSQL renders the label-names query (see TimeSeriesLabelNames), with the
+// same filters and checks as SQL.
+func (q LabelValuesQuery) NamesSQL() (string, error) {
+	return q.render("arrayJoin(groupUniqArrayArray(tags.keys))")
+}
+
+// render selects expr as the sorted column v from the series that pass the
+// where conditions and q's filters, with q's limits.
+func (q LabelValuesQuery) render(expr string, where ...string) (string, error) {
+	if !tableNameRe.MatchString(q.Table) {
+		return "", fmt.Errorf("invalid table name %q", q.Table)
+	}
 	if q.Cluster != "" {
 		where = append(where, "tags['cluster'] = "+quote(q.Cluster))
 	}
@@ -107,8 +140,11 @@ func (q LabelValuesQuery) SQL() (string, error) {
 		where = append(where, q.windowSQL())
 	}
 
-	sql := "SELECT DISTINCT " + col + " AS v FROM timeSeriesTags(" + q.Table + ")" +
-		" WHERE " + strings.Join(where, " AND ") + " ORDER BY v"
+	sql := "SELECT " + expr + " AS v FROM timeSeriesTags(" + q.Table + ")"
+	if len(where) > 0 {
+		sql += " WHERE " + strings.Join(where, " AND ")
+	}
+	sql += " ORDER BY v"
 	if q.Limit > 0 {
 		sql += " LIMIT " + strconv.Itoa(q.Limit)
 	}

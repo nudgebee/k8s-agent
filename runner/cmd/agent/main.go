@@ -335,8 +335,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	// query API once a probe finds node-agent data there (see the watcher
 	// below); ForURL keeps each backend's auth.
 	chPromQL := clickhousePromQLURL(cfg)
-	// While PromQL goes to ClickHouse, label-values lookups are answered from
-	// the TimeSeries table with SQL (clickhouse_labels.go), and the
+	// While PromQL goes to ClickHouse, label lookups are answered from the
+	// TimeSeries table with SQL (clickhouse_labels.go), and the
 	// /prometheus-v2 proxy goes to ClickHouse as the ClickHouse user.
 	var chLabels *clickhouseLabels
 	var chProxy *clickhouseProxy
@@ -364,6 +364,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	}
 	ph := prometheus.Handlers(promClient)
 	if chLabels != nil {
+		ph["prometheus_label_names"] = chLabels.rawLabelNamesHandler(ph["prometheus_label_names"])
 		ph["prometheus_label_values"] = chLabels.rawLabelValuesHandler(ph["prometheus_label_values"])
 	}
 	maps.Copy(handlers, ph)

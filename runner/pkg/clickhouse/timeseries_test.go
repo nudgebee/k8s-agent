@@ -118,6 +118,48 @@ func TestLabelValuesSQL(t *testing.T) {
 	}
 }
 
+func TestLabelNamesSQL(t *testing.T) {
+	cases := []struct {
+		name string
+		q    LabelValuesQuery
+		want string
+	}{
+		{
+			name: "no filter",
+			q:    LabelValuesQuery{Table: "default.ts"},
+			want: "SELECT arrayJoin(groupUniqArrayArray(tags.keys)) AS v FROM timeSeriesTags(default.ts) ORDER BY v",
+		},
+		{
+			name: "selector, cluster, window, limits",
+			q: LabelValuesQuery{Table: "default.ts", Cluster: "c1", Start: time.UnixMilli(1_700_000_000_000),
+				Selectors: [][]Matcher{mustSel(t, `a{job="x"}`)}, Limit: 5, MaxExecution: 10 * time.Second, MaxMemory: 1000},
+			want: "SELECT arrayJoin(groupUniqArrayArray(tags.keys)) AS v FROM timeSeriesTags(default.ts)" +
+				" WHERE tags['cluster'] = 'c1' AND ((metric_name = 'a' AND tags['job'] = 'x'))" +
+				" AND id IN (SELECT id FROM timeSeriesTimeRanges(default.ts) WHERE id.1 IN (sipHash64('a'))" +
+				" AND max_time >= fromUnixTimestamp64Milli(1700000000000))" +
+				" ORDER BY v LIMIT 5 SETTINGS max_execution_time = 10, max_memory_usage = 1000",
+		},
+	}
+	for _, c := range cases {
+		got, err := c.q.NamesSQL()
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.name, got, c.want)
+		}
+	}
+	for _, bad := range []LabelValuesQuery{
+		{Table: "ts; DROP TABLE x"},
+		{Table: "default.ts", Selectors: [][]Matcher{{{"bad-label", "=", "x"}}}},
+	} {
+		if sql, err := bad.NamesSQL(); err == nil {
+			t.Errorf("%+v: got %q, want an error", bad, sql)
+		}
+	}
+}
+
 func TestTimeSeriesLabelValues(t *testing.T) {
 	var gotSQL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +183,14 @@ func TestTimeSeriesLabelValues(t *testing.T) {
 	}
 	if !strings.HasPrefix(gotSQL, "SELECT DISTINCT metric_name") || !strings.HasSuffix(gotSQL, "FORMAT JSONCompact") {
 		t.Errorf("sql = %q", gotSQL)
+	}
+
+	got, err = c.TimeSeriesLabelNames(context.Background(), LabelValuesQuery{Table: "default.ts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []string{"a", "b"}) || !strings.HasPrefix(gotSQL, "SELECT arrayJoin(groupUniqArrayArray(tags.keys))") {
+		t.Errorf("names = %v, sql = %q", got, gotSQL)
 	}
 
 	_, err = c.TimeSeriesLabelValues(context.Background(), LabelValuesQuery{Table: "default.ts", Label: "__name__", Cluster: "fail"})

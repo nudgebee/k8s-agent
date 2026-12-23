@@ -23,7 +23,8 @@ Configured via `PROMETHEUS_URL` + optional `PROMETHEUS_HEADERS`.
 |---|---|---|---|
 | `prometheus_query` | `/api/v1/query` | `query` | `time`, `timeout` |
 | `prometheus_query_range` | `/api/v1/query_range` | `query`, `start`, `end`, `step` | `timeout` |
-| `prometheus_labels` | `/api/v1/labels` | — | `start`, `end`, `match[]` |
+| `prometheus_labels` | `/api/v1/label/{label_name}/values`, wrapped in a finding | `label_name` | `start`, `end`, `match[]` |
+| `prometheus_label_names` | `/api/v1/labels` | — | `start`, `end`, `match[]` |
 | `prometheus_label_values` | `/api/v1/label/{name}/values` | `label` | `start`, `end`, `match[]` |
 | `prometheus_series` | `/api/v1/series` | `match[]` | `start`, `end` |
 | `prometheus_alerts` | `/api/v1/alerts` | — | — |
