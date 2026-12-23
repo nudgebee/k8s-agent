@@ -103,6 +103,7 @@ func TestFromEnv_ReadsAllFields(t *testing.T) {
 		ClickHouseLogsTable:    "otel_logs",
 
 		ClickHousePromQLMaxMemory: DefaultClickHousePromQLMaxMemory,
+		ClickHousePromQLTimeout:   DefaultClickHousePromQLTimeout,
 	}
 	if !reflect.DeepEqual(c, want) {
 		t.Errorf("Config\n got:  %+v\n want: %+v", c, want)
@@ -367,6 +368,33 @@ func TestFromEnv_ClickHousePromQLMaxMemory(t *testing.T) {
 		}
 		if c.ClickHousePromQLMaxMemory != tc.want {
 			t.Errorf("CLICKHOUSE_PROMQL_MAX_MEMORY=%q: got %d; want %d", tc.env, c.ClickHousePromQLMaxMemory, tc.want)
+		}
+	}
+}
+
+// CLICKHOUSE_PROMQL_TIMEOUT sets the timeout; unset, invalid, zero or
+// negative keeps the default.
+func TestFromEnv_ClickHousePromQLTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", DefaultClickHousePromQLTimeout},
+		{"90s", 90 * time.Second},
+		{"3m", 3 * time.Minute},
+		{"0s", DefaultClickHousePromQLTimeout},
+		{"-5s", DefaultClickHousePromQLTimeout},
+		{"150", DefaultClickHousePromQLTimeout},
+	} {
+		t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
+		t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
+		t.Setenv("CLICKHOUSE_PROMQL_TIMEOUT", tc.env)
+		c, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ClickHousePromQLTimeout != tc.want {
+			t.Errorf("CLICKHOUSE_PROMQL_TIMEOUT=%q: got %v; want %v", tc.env, c.ClickHousePromQLTimeout, tc.want)
 		}
 	}
 }
