@@ -130,6 +130,37 @@ func TestClickhouseProxyLabelValuesPOSTForm(t *testing.T) {
 	}
 }
 
+// Label names come from SQL too: ClickHouse's own /api/v1/labels runs out of
+// memory. GET and POST forms, with the same filters and limits as values.
+func TestClickhouseProxyLabelNamesFromSQL(t *testing.T) {
+	form := url.Values{"match[]": {`kube_pod_info{namespace="a"}`}, "start": {"1700000000"}}.Encode()
+	for _, r := range []*dispatch.GrafanaRequest{
+		{Method: "GET", URL: "/api/v1/labels?" + form},
+		{Method: "POST", URL: "/api/v1/labels", Body: base64.StdEncoding.EncodeToString([]byte(form))},
+	} {
+		p, f := newTestCHProxy(t, true)
+		resp := p.handle(context.Background(), r)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(decodeBody(t, resp), `"status":"success"`) {
+			t.Fatalf("%s: status %d: %s", r.Method, resp.StatusCode, decodeBody(t, resp))
+		}
+		if len(f.prom) != 0 || len(f.sql) != 1 {
+			t.Fatalf("%s: prom requests %d, sql %d; want 0 and 1", r.Method, len(f.prom), len(f.sql))
+		}
+		for _, want := range []string{
+			"SELECT arrayJoin(groupUniqArrayArray(tags.keys)) AS v FROM timeSeriesTags(default.node_agent_ts)",
+			"tags['cluster'] = 'c1'",
+			"metric_name = 'kube_pod_info' AND tags['namespace'] = 'a'",
+			"max_time >= fromUnixTimestamp64Milli(1700000000000)",
+			"max_memory_usage = 1000000000",
+			"max_execution_time = ",
+		} {
+			if !strings.Contains(f.sql[0], want) {
+				t.Errorf("%s: sql lacks %q:\n%s", r.Method, want, f.sql[0])
+			}
+		}
+	}
+}
+
 func TestClickhouseProxyBadRequests(t *testing.T) {
 	p, f := newTestCHProxy(t, true)
 	for _, u := range []string{
@@ -137,6 +168,8 @@ func TestClickhouseProxyBadRequests(t *testing.T) {
 		"/api/v1/label/__name__/values?start=yesterday",
 		"/api/v1/label/__name__/values?limit=-1",
 		"/api/v1/label/bad-label/values",
+		"/api/v1/labels?match[]=" + url.QueryEscape("{a"),
+		"/api/v1/labels?start=yesterday",
 	} {
 		resp := p.handle(context.Background(), &dispatch.GrafanaRequest{Method: "GET", URL: u})
 		body := decodeBody(t, resp)
@@ -242,6 +275,43 @@ func TestRawLabelValuesHandler(t *testing.T) {
 	}
 }
 
+func TestRawLabelNamesHandler(t *testing.T) {
+	p, f := newTestCHProxy(t, true)
+	next := func(context.Context, map[string]any) (any, error) { return "next", nil }
+	h := p.labels.rawLabelNamesHandler(next)
+	got, err := h(context.Background(), map[string]any{"match[]": []any{"m"}, "start": "1700000000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, ok := got.(json.RawMessage); !ok || !strings.Contains(string(raw), `"status":"success"`) {
+		t.Errorf("got %v", got)
+	}
+	if len(f.sql) != 1 || !strings.Contains(f.sql[0], "tags.keys") || !strings.Contains(f.sql[0], "id.1 IN (sipHash64('m'))") {
+		t.Errorf("sql = %v", f.sql)
+	}
+	p.labels.active = func() bool { return false }
+	if got, _ := h(context.Background(), nil); got != "next" {
+		t.Errorf("inactive: got %v, want next", got)
+	}
+}
+
+// JSON numbers arrive as float64; dropping them would silently widen the
+// window and lift the limit.
+func TestActionParamsNumbers(t *testing.T) {
+	var p map[string]any
+	if err := json.Unmarshal([]byte(`{"start":1700000000,"end":1700003600.5,"limit":3,"match[]":"m"}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	got := actionParams(p)
+	want := url.Values{"start": {"1700000000"}, "end": {"1700003600.5"}, "limit": {"3"}, "match[]": {"m"}}
+	if got.Encode() != want.Encode() {
+		t.Errorf("params = %v, want %v", got, want)
+	}
+	if got := actionParams(map[string]any{"start": "", "limit": true}); got.Has("start") || got.Has("limit") {
+		t.Errorf("empty or wrong-typed params were kept: %v", got)
+	}
+}
+
 func TestParsePromTime(t *testing.T) {
 	for in, want := range map[string]time.Time{
 		"":                     {},
@@ -261,12 +331,12 @@ func TestParsePromTime(t *testing.T) {
 	}
 }
 
-func TestPromLabelValuesBodyExecutionError(t *testing.T) {
-	status, body := promLabelValuesBody(nil, io.ErrUnexpectedEOF)
+func TestPromLabelsBodyExecutionError(t *testing.T) {
+	status, body := promLabelsBody(nil, io.ErrUnexpectedEOF)
 	if status != http.StatusUnprocessableEntity || !strings.Contains(string(body), `"errorType":"execution"`) {
 		t.Errorf("%d %s", status, body)
 	}
-	status, body = promLabelValuesBody(nil, nil)
+	status, body = promLabelsBody(nil, nil)
 	if status != http.StatusOK || string(body) != `{"data":[],"status":"success"}` {
 		t.Errorf("%d %s", status, body)
 	}

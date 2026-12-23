@@ -11,7 +11,7 @@
 //	                             PromQL sent to ClickHouse (empty = no filter)
 //	KUBE_STATE_METRICS_ENABLED - serve kube-state-metrics series from the informer
 //	                             cache at /metrics/kube-state (default false)
-//	CLICKHOUSE_PROMQL_MAX_MEMORY - bytes one PromQL or label-values query may use
+//	CLICKHOUSE_PROMQL_MAX_MEMORY - bytes one PromQL or label query may use
 //	                             in ClickHouse (default 1000000000)
 //	CLICKHOUSE_PROMQL_TIMEOUT  - how long one PromQL query may run while PromQL
 //	                             goes to ClickHouse, as a Go duration (default 150s)
@@ -393,7 +393,7 @@ type Config struct {
 	// refuse them. 0: no limit.
 	ClickHouseReaderMaxConcurrentQueries int
 	// ClickHousePromQLMaxMemory is the max_memory_usage, in bytes, of each
-	// PromQL and label-values query the runner sends to ClickHouse, so a
+	// PromQL and label query the runner sends to ClickHouse, so a
 	// broad query cannot take the memory that inserts and the other queries
 	// share. A value that is not a positive number gives the default:
 	// ClickHouse takes 0 as no limit.
