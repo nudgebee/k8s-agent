@@ -1105,6 +1105,16 @@ clickhouse:
     # them are kept: to store less, send less, and watch ClickHouse's disk and
     # memory. Counters must be cumulative (the OTLP default).
     applicationMetrics: true
+    # Also store HTTP requests summed per called workload, as
+    # nb_workload_http_requests_duration_seconds (histogram) and
+    # nb_workload_http_requests_total (by status). The node agent's own HTTP
+    # metrics have a series per calling container and address, and for a busy
+    # workload that is too many to query over days; these have one set per
+    # node. Requests to hosts outside the cluster are left out. The collector
+    # keeps the last value of every in-cluster HTTP series, so watch its
+    # memory. For about a minute around a collector restart or rollout the
+    # counts can be off.
+    workloadHttpMetrics: false
     # Skip verifying the kubelet's serving certificate when scraping PVC usage.
     # Most kubelets serve a self-signed certificate that the cluster CA does
     # not sign, and verification fails. Set false where kubelet serving
