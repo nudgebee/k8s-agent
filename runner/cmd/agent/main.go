@@ -341,6 +341,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	var chLabels *clickhouseLabels
 	var chProxy *clickhouseProxy
 	if chPromQL != "" {
+		// ClickHouse's PromQL is slower than a Prometheus, so the client
+		// waits longer; clickhousePromQLRequests turns the same timeout into
+		// each query's max_execution_time. It is set only here, where no
+		// Prometheus is configured; one discovered later shares the client.
+		promClient.HTTP.Timeout = cfg.ClickHousePromQLTimeout
 		chAuth := clickhousePromQLRequests(promClient, chPromQL, cfg.ClickHouseUser, cfg.ClickHousePassword, cfg.ClickHousePromQLMaxMemory)
 		chLabels = &clickhouseLabels{
 			ch: chclient.New(chclient.Config{

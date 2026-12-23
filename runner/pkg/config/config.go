@@ -13,6 +13,8 @@
 //	                             cache at /metrics/kube-state (default false)
 //	CLICKHOUSE_PROMQL_MAX_MEMORY - bytes one PromQL or label-values query may use
 //	                             in ClickHouse (default 1000000000)
+//	CLICKHOUSE_PROMQL_TIMEOUT  - how long one PromQL query may run while PromQL
+//	                             goes to ClickHouse, as a Go duration (default 150s)
 package config
 
 import (
@@ -30,6 +32,13 @@ import (
 // CLICKHOUSE_PROMQL_MAX_MEMORY is unset, sized for the chart's ClickHouse pod
 // limit (2000Mi).
 const DefaultClickHousePromQLMaxMemory = 1_000_000_000
+
+// DefaultClickHousePromQLTimeout is ClickHousePromQLTimeout when
+// CLICKHOUSE_PROMQL_TIMEOUT is unset. ClickHouse's PromQL engine is slower
+// than a Prometheus: a service map's heaviest queries (TCP and HTTP edges)
+// take over a minute on a busy cluster, and the map is not drawn without
+// them. The relay waits 180s for the whole map.
+const DefaultClickHousePromQLTimeout = 150 * time.Second
 
 type Config struct {
 	AuthSecretKey   string
@@ -389,6 +398,11 @@ type Config struct {
 	// share. A value that is not a positive number gives the default:
 	// ClickHouse takes 0 as no limit.
 	ClickHousePromQLMaxMemory int64
+	// ClickHousePromQLTimeout is the PromQL client's HTTP timeout when PromQL
+	// can fall back to ClickHouse (no Prometheus configured), and so also the
+	// max_execution_time each query gets there. A value that is not a
+	// positive duration gives the default.
+	ClickHousePromQLTimeout time.Duration
 }
 
 // FromEnv reads config from env vars and returns it. Missing required fields
@@ -549,6 +563,9 @@ func FromEnv() (*Config, error) {
 	c.ClickHousePromQLMaxMemory = DefaultClickHousePromQLMaxMemory
 	if n, err := strconv.ParseInt(os.Getenv("CLICKHOUSE_PROMQL_MAX_MEMORY"), 10, 64); err == nil && n > 0 {
 		c.ClickHousePromQLMaxMemory = n
+	}
+	if c.ClickHousePromQLTimeout = parseDuration(os.Getenv("CLICKHOUSE_PROMQL_TIMEOUT"), DefaultClickHousePromQLTimeout); c.ClickHousePromQLTimeout <= 0 {
+		c.ClickHousePromQLTimeout = DefaultClickHousePromQLTimeout
 	}
 	c.K8sWatchCustomResources, c.K8sWatchCustomResourcesErr = ParseK8sWatchCustomResources(os.Getenv("K8S_WATCH_CUSTOM_RESOURCES"))
 	if v, ok := os.LookupEnv("SCANNER_NODE_ACCESS_IMAGES"); ok {
