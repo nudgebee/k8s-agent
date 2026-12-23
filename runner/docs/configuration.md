@@ -22,6 +22,7 @@ The agent reads its config from environment variables at startup. Variable names
 | Variable | Default | Description |
 |---|---|---|
 | `HTTP_LISTEN_ADDR` | `:5000` | Address for the agent's HTTP server (`/api/alerts`, `/metrics`, `/healthz`). |
+| `HTTP_ACTIONS_ENABLED` | `false` | Serve `POST /api/actions`, which runs an action without the relay. The HTTP server has no authentication, so use it only for local testing. |
 
 ## Subsystem toggles
 

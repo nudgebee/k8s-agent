@@ -144,6 +144,11 @@ type Config struct {
 	// abused for DoS/info-disclosure, so enable only for active debugging.
 	PprofEnabled bool
 
+	// HTTPActionsEnabled serves POST /api/actions on the HTTP listener, which
+	// runs an action without the relay. Off by default: the listener has no
+	// authentication. For local testing.
+	HTTPActionsEnabled bool
+
 	// Discovery: enabled when DiscoveryEnabled=true. Resync interval is
 	// DISCOVERY_RESYNC (default 30m); KUBECONFIG env is honoured by client-go.
 	DiscoveryEnabled bool
@@ -481,6 +486,7 @@ func FromEnv() (*Config, error) {
 		LokiRulesURL:       os.Getenv("LOKI_RULES_URL"),
 		HTTPListenAddr:     cmp(os.Getenv("HTTP_LISTEN_ADDR"), ":5000"),
 		PprofEnabled:       envBool("PPROF_ENABLED", false),
+		HTTPActionsEnabled: envBool("HTTP_ACTIONS_ENABLED", false),
 		// K8s subsystems default-on so the agent is drop-in compatible with
 		// the legacy runner Deployment — no env additions needed for cutover.
 		// Operators can opt out per-subsystem via DISCOVERY_ENABLED=false etc.

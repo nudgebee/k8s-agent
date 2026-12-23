@@ -1360,28 +1360,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 			mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 			mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 		}
-		mux.HandleFunc("/api/actions", func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost {
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // cap request body at 1 MiB
-			var body relay.ActionRequestBody
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			msg, _ := json.Marshal(relay.ExternalActionRequest{Body: body, RequestID: "http-direct"})
-			var resp *relay.Response
-			disp.Handle(r.Context(), msg, func(res *relay.Response) error { resp = res; return nil })
-			if resp == nil {
-				http.Error(w, "no response", http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(resp.StatusCode)
-			_ = json.NewEncoder(w).Encode(resp)
-		})
+		registerActionsEndpoint(mux, cfg.HTTPActionsEnabled, logger, disp.Handle)
 		srv := &http.Server{
 			Addr:              cfg.HTTPListenAddr,
 			Handler:           mux,
