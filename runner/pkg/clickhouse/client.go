@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nudgebee/nudgebee-agent/pkg/redact"
@@ -92,8 +93,22 @@ func New(cfg Config) *Client {
 	return c
 }
 
-// acquire takes a query slot, waiting for one until ctx ends or queueWait has
-// passed. The caller releases it by receiving from c.slots.
+// Acquire takes one of the query slots Config.MaxConcurrent sets, waiting for
+// one until ctx ends or MaxQueueWait has passed, and returns the func that
+// gives it back. Query does this itself: it is for a query that reaches
+// ClickHouse as this client's user some other way, such as its Prometheus API.
+// Without MaxConcurrent it returns at once.
+func (c *Client) Acquire(ctx context.Context) (release func(), err error) {
+	if c.slots == nil {
+		return func() {}, nil
+	}
+	if err := c.acquire(ctx); err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(func() { <-c.slots }), nil
+}
+
+// acquire is Acquire's wait. The slot is released by receiving from c.slots.
 func (c *Client) acquire(ctx context.Context) error {
 	// With a free slot and an ended context a select picks either, so look at
 	// the context first: a request that is already dead takes no slot.
@@ -173,12 +188,11 @@ func (c *Client) Query(ctx context.Context, query string, values []any) (*QueryR
 		q += " FORMAT JSONCompact"
 	}
 
-	if c.slots != nil {
-		if err := c.acquire(ctx); err != nil {
-			return errResult(err.Error()), nil
-		}
-		defer func() { <-c.slots }()
+	release, err := c.Acquire(ctx)
+	if err != nil {
+		return errResult(err.Error()), nil
 	}
+	defer release()
 
 	v := url.Values{}
 	v.Set("database", c.Database)

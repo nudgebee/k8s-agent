@@ -52,9 +52,9 @@ spec:
   {{- /* Nothing in the pod template may depend on the chart version, or every
          chart release restarts ClickHouse. So the checksum covers only the
          ConfigMaps' names and data (their labels carry helm.sh/chart), and the
-         pod labels leave out helm.sh/chart. The reader's and vmalert's users
-         files (clickhouse-reader-users.yaml, clickhouse-vmalert-users.yaml)
-         are left out: ClickHouse reloads users.d when it changes, so a changed
+         pod labels leave out helm.sh/chart. The limited users' files
+         (clickhouse-reader-users.yaml, clickhouse-vmalert-users.yaml,
+         clickhouse-promql-users.yaml) are left out: ClickHouse reloads users.d when it changes, so a changed
          limit needs no restart. */}}
   {{- $configData := list }}
   {{- range (splitList "\n---" (include (print $.Template.BasePath "/clickhouse-configmap.yaml") .)) }}
@@ -112,7 +112,7 @@ spec:
                   key: {{ include "nudgebee-agent.clickhouse.secretKey" . }}
             # Always set, whether or not the users exist, so turning vmalert on
             # doesn't restart ClickHouse.
-            {{- range $user := list "reader" "vmalert" }}
+            {{- range $user := list "reader" "vmalert" "promql" }}
             - name: CLICKHOUSE_{{ upper $user }}_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -209,6 +209,10 @@ spec:
                      template alone (clickhouse-vmalert-users.yaml). */}}
               - configMap:
                   name: {{ $fullname }}-vmalert-users
+                  optional: true
+              {{- /* The same for the PromQL user (clickhouse-promql-users.yaml). */}}
+              - configMap:
+                  name: {{ $fullname }}-promql-users
                   optional: true
         {{- if not $persistence }}
         - name: data

@@ -886,7 +886,7 @@ jobs:
           def ref(container, name):
               r = next(e for e in container["env"] if e["name"] == name)["valueFrom"]["secretKeyRef"]
               return r["name"], r["key"]
-          def check(what, secret, admin, reader, vmalert, *args):
+          def check(what, secret, admin, reader, vmalert, promql, *args):
               docs = render(*args)
               pod = lambda kind, name: docs[(kind, name)]["spec"]["template"]["spec"]
               ch = pod("StatefulSet", "nudgebee-agent-clickhouse-shard0")["containers"][0]
@@ -896,9 +896,10 @@ jobs:
                   "ClickHouse admin": ref(ch, "CLICKHOUSE_ADMIN_PASSWORD"), "runner admin": ref(runner, "CLICKHOUSE_PASSWORD"),
                   "ClickHouse reader": ref(ch, "CLICKHOUSE_READER_PASSWORD"), "runner reader": ref(runner, "CLICKHOUSE_READER_PASSWORD"),
                   "ClickHouse vmalert": ref(ch, "CLICKHOUSE_VMALERT_PASSWORD"),
+                  "ClickHouse promql": ref(ch, "CLICKHOUSE_PROMQL_PASSWORD"), "runner promql": ref(runner, "CLICKHOUSE_PROMQL_PASSWORD"),
                   "vmalert": (mount["secretName"], mount["items"][0]["key"]),
               }
-              keys = {"admin": admin, "reader": reader, "vmalert": vmalert}
+              keys = {"admin": admin, "reader": reader, "vmalert": vmalert, "promql": promql}
               want = {k: (secret, keys[k.split()[-1]]) for k in got}
               assert got == want, (what, got)
               print("ok:", what)
@@ -906,21 +907,90 @@ jobs:
 
           own = "nudgebee-agent-clickhouse"
           pinned = ("--set", "clickhouse.auth.password=pinned")
-          data = check("own passwords by default", own, "admin-password", "reader-password", "vmalert-password", *pinned)
-          assert set(data) == {"admin-password", "reader-password", "vmalert-password"} and len(set(data.values())) == 3, data
+          data = check("own passwords by default", own, "admin-password", "reader-password", "vmalert-password", "promql-password", *pinned)
+          assert set(data) == {"admin-password", "reader-password", "vmalert-password", "promql-password"} and len(set(data.values())) == 4, data
           # GitOps tools render without the cluster: a pinned password must give
           # the same Secret every time.
           assert data == render(*pinned)[("Secret", own)]["data"], "the Secret changes between renders"
           # --reuse-values from a chart without the setting keeps its runner
           # image, which logs the reader in with the admin password.
-          data = check("shared password without the setting", own, *["admin-password"] * 3, "--set", "clickhouse.auth.perUserPasswords=null")
+          data = check("shared password without the setting", own, *["admin-password"] * 4, "--set", "clickhouse.auth.perUserPasswords=null")
           assert set(data) == {"admin-password"}, data
           ref_mine = "opentelemetry-collector.extraEnvs[0].valueFrom.secretKeyRef"
           mine = ("--set", "clickhouse.auth.existingSecret=mine", "--set", "opentelemetry-collector.extraEnvs[0].name=CLICKHOUSE_PASSWORD",
                   "--set", ref_mine + ".name=mine", "--set", ref_mine + ".key=admin-password")
-          check("own Secret without the keys shares the password", "mine", *["admin-password"] * 3, *mine)
-          check("own Secret with the keys", "mine", "admin-password", "r", "v", *mine,
-                "--set", "clickhouse.auth.existingSecretReaderKey=r", "--set", "clickhouse.auth.existingSecretVmalertKey=v")
+          check("own Secret without the keys shares the password", "mine", *["admin-password"] * 4, *mine)
+          check("own Secret with the keys", "mine", "admin-password", "r", "v", "p", *mine,
+                "--set", "clickhouse.auth.existingSecretReaderKey=r", "--set", "clickhouse.auth.existingSecretVmalertKey=v",
+                "--set", "clickhouse.auth.existingSecretPromqlKey=p")
+          PY
+
+      # While PromQL goes to ClickHouse, the runner sends it as a read-only user
+      # whose caps a query can lower but not raise. The runner must not ask for
+      # more than the caps allow, or ClickHouse refuses every query.
+      - name: Assert the PromQL user
+        run: |
+          pip install pyyaml
+          python - <<'PY'
+          import re, subprocess, yaml
+          TS = ("--set", "clickhouse.timeseries.enabled=true")
+          def render(*args):
+              out = subprocess.run(["helm", "template", "nudgebee-agent", "charts/nudgebee-agent", "--namespace", "nudgebee-agent", *args],
+                                   check=True, capture_output=True, text=True).stdout
+              docs = {(d["kind"], d["metadata"]["name"]): d for d in yaml.safe_load_all(out) if d}
+              cm = docs.get(("ConfigMap", "nudgebee-agent-clickhouse-promql-users"))
+              env = {}  # the last entry of a name wins, as in a pod
+              for e in docs[("Deployment", "nudgebee-agent-runner")]["spec"]["template"]["spec"]["containers"][0]["env"]:
+                  env[e["name"]] = e.get("value")
+              return cm and cm["data"]["nudgebee-promql.xml"], env, docs
+          def extra(name, value):
+              return ("--set", f"runner.additional_env_vars[0].name={name}", "--set-string", f"runner.additional_env_vars[0].value={value}")
+          def caps(xml):
+              default = {k: int(v) for k, v in re.findall(r"<(max_\w+)>(\d+)</", xml)}
+              most = {k: int(v) for k, v in re.findall(r"<(max_\w+)><min>1</min><max>(\d+)</max>", xml)}
+              assert default == most, (default, most)
+              return default
+
+          xml, env, docs = render(*TS)
+          for want in ("<readonly>2</readonly>", '<password from_env="CLICKHOUSE_PROMQL_PASSWORD" optional="true"/>',
+                       "<enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>",
+                       "<query>GRANT SELECT, CREATE TEMPORARY TABLE ON *.*</query>"):
+              assert want in xml, want
+          # CREATE TEMPORARY TABLE lets a user write through table functions;
+          # this pinned setting is what refuses it, for vmalert's user too.
+          vmalert = render(*TS, "--set", "vmalert.enabled=true")[2][("ConfigMap", "nudgebee-agent-clickhouse-vmalert-users")]["data"]["nudgebee-vmalert.xml"]
+          for user in (xml, vmalert):
+              for want in ("<min_free_disk_bytes_to_perform_insert>1000000000000000000</min_free_disk_bytes_to_perform_insert>",
+                           "<min_free_disk_bytes_to_perform_insert><readonly/></min_free_disk_bytes_to_perform_insert>"):
+                  assert want in user, want
+          # A merge_tree setting of that name would win over the users'.
+          assert "min_free_disk_bytes_to_perform_insert" not in docs[("ConfigMap", "nudgebee-agent-clickhouse-extra")]["data"]["01_extra_overrides.xml"]
+          assert caps(xml) == {"max_execution_time": 600, "max_memory_usage": 1000000000,
+                               "max_memory_usage_for_user": 1200000000, "max_concurrent_queries_for_user": 4}, caps(xml)
+          got = {k: v for k, v in env.items() if k.startswith("CLICKHOUSE_PROMQL_")}
+          assert got == {"CLICKHOUSE_PROMQL_USER": "nudgebee_promql", "CLICKHOUSE_PROMQL_PASSWORD": None,
+                         "CLICKHOUSE_PROMQL_MAX_CONCURRENT_QUERIES": "4", "CLICKHOUSE_PROMQL_MAX_MEMORY": "1000000000"}, got
+          users = next(v for v in docs[("StatefulSet", "nudgebee-agent-clickhouse-shard0")]["spec"]["template"]["spec"]["volumes"] if v["name"] == "users")
+          assert {"configMap": {"name": "nudgebee-agent-clickhouse-promql-users", "optional": True}} in users["projected"]["sources"], users
+
+          # The caps follow a per-query cap raised in values, or in the runner's
+          # environment, which was the only way to raise it in earlier charts.
+          for args in (("--set", "clickhouse.promql.maxMemoryUsage=2000000000"), extra("CLICKHOUSE_PROMQL_MAX_MEMORY", "2000000000")):
+              xml, env, _ = render(*TS, *args)
+              c = caps(xml)
+              assert c["max_memory_usage"] == c["max_memory_usage_for_user"] == 2000000000 == int(env["CLICKHOUSE_PROMQL_MAX_MEMORY"]), (args, c, env)
+          xml, env, _ = render(*TS, *extra("CLICKHOUSE_PROMQL_MAX_MEMORY", "500000000"))
+          assert caps(xml)["max_memory_usage"] == 1000000000 and env["CLICKHOUSE_PROMQL_MAX_MEMORY"] == "500000000"
+
+          # No user, and nothing that names it: PromQL doesn't go to the bundled
+          # ClickHouse, the user is off, or --reuse-values kept values from before it.
+          for what, args in {"timeseries off": (), "off": (*TS, "--set", "clickhouse.promql.enabled=false"),
+                             "values from before it": (*TS, "--set", "clickhouse.promql=null")}.items():
+              xml, env, _ = render(*args)
+              assert xml is None and "CLICKHOUSE_PROMQL_USER" not in env, what
+          _, env, _ = render(*TS, *extra("CLICKHOUSE_HOST", "ch.example"))
+          assert "CLICKHOUSE_PROMQL_USER" not in env, "the runner names the user on another ClickHouse"
+          print("ok: PromQL runs as a capped read-only user")
           PY
 
       # The runner's Secrets access is opt-in only. A default or write-mode render

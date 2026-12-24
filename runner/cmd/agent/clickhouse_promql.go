@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	chclient "github.com/nudgebee/nudgebee-agent/pkg/clickhouse"
@@ -60,19 +62,89 @@ func clickhousePromQLURL(cfg *config.Config) string {
 	return c.BaseURL + clickhousePromQLPath
 }
 
-// clickhousePromQLRequests gives requests to chURL basic auth as the
-// ClickHouse user and query limits (clickhouseQueryLimits, with maxMemory
-// bytes per query), and leaves the client's configured authorizer for any
-// Prometheus that SetURL points it at later. Set once, at startup: the URL changes at runtime, the authorizer
-// does not. It returns the ClickHouse authorizer, for other requests to chURL.
-func clickhousePromQLRequests(c *prometheus.Client, chURL, user, password string, maxMemory int64) prometheus.Authorizer {
-	var maxWait time.Duration
-	if c.HTTP != nil {
-		maxWait = c.HTTP.Timeout
-	}
-	limits := &clickhouseQueryLimits{auth: prometheus.NewBasicAuth(user, password), maxWait: maxWait, maxMemory: maxMemory}
+// clickhousePromQLRequests gives requests to chURL basic auth as ch's user,
+// query limits (clickhouseQueryLimits, with maxMemory bytes per query) and one
+// of ch's query slots (clickhouseSlots), and leaves the client's configured
+// authorizer for any Prometheus that SetURL points it at later. Set once, at
+// startup: the URL changes at runtime, the authorizer and the transport do
+// not. It returns the ClickHouse authorizer, for other requests to chURL.
+func clickhousePromQLRequests(c *prometheus.Client, chURL string, ch *chclient.Client, maxMemory int64) prometheus.Authorizer {
+	limits := &clickhouseQueryLimits{auth: prometheus.NewBasicAuth(ch.User, ch.Password), maxWait: c.HTTP.Timeout, maxMemory: maxMemory}
 	c.Auth = prometheus.ForURL(chURL, limits, c.Auth)
+	next := c.HTTP.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	c.HTTP.Transport = &clickhouseSlots{base: chURL + "/", ch: ch, next: next}
 	return limits
+}
+
+// clickhouseSlots is the transport for ClickHouse's Prometheus API, under base.
+// Each request there holds one of ch's query slots, which label lookups share,
+// until its response has been read: ClickHouse refuses the user's queries past
+// max_concurrent_queries_for_user, so the rest wait here. Requests elsewhere (a
+// Prometheus discovered later shares the client) go straight to next.
+type clickhouseSlots struct {
+	base string
+	ch   *chclient.Client
+	next http.RoundTripper
+}
+
+func (t *clickhouseSlots) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.HasPrefix(req.URL.String(), t.base) {
+		return t.next.RoundTrip(req)
+	}
+	release, err := t.ch.Acquire(req.Context())
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	resp, err := t.next.RoundTrip(withinDeadline(req))
+	if err != nil {
+		release()
+		return nil, err
+	}
+	resp.Body = &slotBody{ReadCloser: resp.Body, release: release}
+	return resp, nil
+}
+
+// slotBody gives the query slot back when the response is closed.
+type slotBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *slotBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
+}
+
+// withinDeadline is req with its max_execution_time lowered to the time left
+// before its deadline: clickhouseQueryLimits set it before the wait for a slot,
+// and ClickHouse runs a PromQL query to the end after the caller has gone. req
+// itself is not changed, as RoundTrip must not.
+func withinDeadline(req *http.Request) *http.Request {
+	dl, ok := req.Context().Deadline()
+	if !ok {
+		return req
+	}
+	q := req.URL.Query()
+	left := wholeSeconds(time.Until(dl))
+	if n, err := strconv.ParseInt(q.Get("max_execution_time"), 10, 64); err != nil || n <= left {
+		return req
+	}
+	q.Set("max_execution_time", strconv.FormatInt(left, 10))
+	req = req.Clone(req.Context())
+	req.URL.RawQuery = q.Encode()
+	return req
+}
+
+// wholeSeconds rounds d up to whole seconds, at least 1: ClickHouse takes a
+// max_execution_time of 0 as no limit.
+func wholeSeconds(d time.Duration) int64 {
+	return max(1, int64(math.Ceil(d.Seconds())))
 }
 
 // clickhouseQueryLimits bounds each PromQL query ClickHouse runs. ClickHouse
@@ -113,8 +185,7 @@ func (l *clickhouseQueryLimits) Apply(ctx context.Context, req *http.Request) er
 	}
 	q.Del("timeout")
 	if wait > 0 {
-		// Whole seconds, at least 1: 0 would mean no limit.
-		q.Set("max_execution_time", strconv.FormatInt(max(1, int64(math.Ceil(wait.Seconds()))), 10))
+		q.Set("max_execution_time", strconv.FormatInt(wholeSeconds(wait), 10))
 	}
 	q.Set("max_memory_usage", strconv.FormatInt(clickhouseMaxMemory(l.maxMemory), 10))
 	req.URL.RawQuery = q.Encode()
