@@ -21,12 +21,11 @@ type Matcher struct {
 // LabelValuesQuery asks for the values of one label in a ClickHouse
 // TimeSeries table, as Prometheus's /api/v1/label/<name>/values does.
 //
-// ClickHouse's own handler for that endpoint reads the label map of every
-// series the table has ever held. Its tags table has no TTL, so on a cluster
-// with pod churn that is tens of millions of rows, and the lookup runs out of
-// memory even for an hour's window. This query reads metric_name, the tags
-// table's primary key, wherever the request allows, and the label map only
-// for the series the selectors leave.
+// ClickHouse's own handler for that endpoint holds the label map of every series
+// in the time range in memory. On a cluster with pod churn that is millions of
+// maps, and a lookup over a few days runs out of memory. This query reads
+// metric_name, in the tags table's primary key, wherever the request allows, and
+// the label map only for the series the selectors leave.
 type LabelValuesQuery struct {
 	Table     string // TimeSeries table, e.g. "default.node_agent_ts"
 	Label     string
@@ -161,53 +160,23 @@ func (q LabelValuesQuery) render(expr string, where ...string) (string, error) {
 	return sql, nil
 }
 
-// windowSQL keeps series with samples in [Start, End]. The time ranges table
-// is keyed by series id, whose first element is sipHash64(metric_name). When
-// every selector names its metrics, only those metrics' ranges are read and
-// the window applies per series. Otherwise the window applies per metric: a
-// series counts when its metric has samples in the window. That is exact for
-// a name lookup with no other matchers, and reading every series' range
-// (tens of millions on a churning cluster) would not fit in memory.
+// seriesHour is the chart's tags_bucket_step_seconds (the table Job in
+// clickhouse-timeseries-job.yaml): the tags table has a row of a series for each
+// hour it has samples in, and bucket is that hour's start.
+const seriesHour = time.Hour
+
+// windowSQL keeps the rows of the hours that overlap [Start, End]. bucket leads
+// the table's sort key, so the other hours are not read. An hour counts whole: a
+// series with samples only just outside the window is still found.
 func (q LabelValuesQuery) windowSQL() string {
 	var bounds []string
 	if !q.Start.IsZero() {
-		bounds = append(bounds, "max_time >= fromUnixTimestamp64Milli("+strconv.FormatInt(q.Start.UnixMilli(), 10)+")")
+		bounds = append(bounds, "bucket > fromUnixTimestamp64Milli("+strconv.FormatInt(q.Start.Add(-seriesHour).UnixMilli(), 10)+")")
 	}
 	if !q.End.IsZero() {
-		bounds = append(bounds, "min_time <= fromUnixTimestamp64Milli("+strconv.FormatInt(q.End.UnixMilli(), 10)+")")
+		bounds = append(bounds, "bucket <= fromUnixTimestamp64Milli("+strconv.FormatInt(q.End.UnixMilli(), 10)+")")
 	}
-	ranges := "timeSeriesTimeRanges(" + q.Table + ")"
-	if names, ok := namedMetrics(q.Selectors); ok {
-		hashes := make([]string, len(names))
-		for i, n := range names {
-			hashes[i] = "sipHash64(" + quote(n) + ")"
-		}
-		return "id IN (SELECT id FROM " + ranges + " WHERE id.1 IN (" + strings.Join(hashes, ", ") + ") AND " + strings.Join(bounds, " AND ") + ")"
-	}
-	return "sipHash64(metric_name) IN (SELECT DISTINCT id.1 FROM " + ranges + " WHERE " + strings.Join(bounds, " AND ") + ")"
-}
-
-// namedMetrics returns the metric names the selectors are limited to, when
-// each selector has a __name__ equality matcher.
-func namedMetrics(selectors [][]Matcher) ([]string, bool) {
-	if len(selectors) == 0 {
-		return nil, false
-	}
-	var names []string
-	for _, sel := range selectors {
-		found := false
-		for _, m := range sel {
-			if m.Name == "__name__" && m.Op == "=" {
-				names = append(names, m.Value)
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, false
-		}
-	}
-	return names, true
+	return strings.Join(bounds, " AND ")
 }
 
 func selectorSQL(sel []Matcher) (string, error) {

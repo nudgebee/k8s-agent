@@ -10,7 +10,7 @@ The Prometheus query API needs readonly=2 and CREATE TEMPORARY TABLE (it stages
 data in temporary tables), and label lookups read the timeSeriesTags table
 function, which needs the same grant. That grant alone would also let the user
 write to a TimeSeries table with INSERT INTO FUNCTION timeSeriesSamples(...),
-which ClickHouse 26.10 runs without asking for INSERT. So the profile pins
+which ClickHouse runs without asking for INSERT. So the profile pins
 min_free_disk_bytes_to_perform_insert to 1 EB: an insert into any table on disk
 needs that much free space, and is refused. Temporary tables are in memory and
 don't need it. The setting in bytes, not the ratio: a merge_tree setting of the

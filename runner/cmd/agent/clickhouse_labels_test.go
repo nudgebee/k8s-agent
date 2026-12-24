@@ -93,8 +93,8 @@ func TestClickhouseProxyLabelValuesFromSQL(t *testing.T) {
 		"SELECT DISTINCT metric_name AS v FROM timeSeriesTags(default.node_agent_ts)",
 		"tags['cluster'] = 'c1'",
 		"match(metric_name, '^(?:.*cpu.*)$')",
-		"max_time >= fromUnixTimestamp64Milli(1700000000000)",
-		"min_time <= fromUnixTimestamp64Milli(1700003600000)",
+		"bucket > fromUnixTimestamp64Milli(1699996400000)",
+		"bucket <= fromUnixTimestamp64Milli(1700003600000)",
 		"max_memory_usage = 1000000000",
 		"max_execution_time = ",
 	} {
@@ -150,7 +150,7 @@ func TestClickhouseProxyLabelNamesFromSQL(t *testing.T) {
 			"SELECT arrayJoin(groupUniqArrayArray(tags.keys)) AS v FROM timeSeriesTags(default.node_agent_ts)",
 			"tags['cluster'] = 'c1'",
 			"metric_name = 'kube_pod_info' AND tags['namespace'] = 'a'",
-			"max_time >= fromUnixTimestamp64Milli(1700000000000)",
+			"bucket > fromUnixTimestamp64Milli(1699996400000)",
 			"max_memory_usage = 1000000000",
 			"max_execution_time = ",
 		} {
@@ -266,7 +266,7 @@ func TestRawLabelValuesHandler(t *testing.T) {
 	if raw, ok := got.(json.RawMessage); !ok || !strings.Contains(string(raw), `"status":"success"`) {
 		t.Errorf("got %v", got)
 	}
-	if len(f.sql) != 1 || !strings.Contains(f.sql[0], "tags['namespace'] = 'a'") || !strings.Contains(f.sql[0], "id.1 IN (sipHash64('m'))") {
+	if len(f.sql) != 1 || !strings.Contains(f.sql[0], "tags['namespace'] = 'a'") || !strings.Contains(f.sql[0], "metric_name = 'm'") {
 		t.Errorf("sql = %v", f.sql)
 	}
 	p.labels.active = func() bool { return false }
@@ -286,7 +286,7 @@ func TestRawLabelNamesHandler(t *testing.T) {
 	if raw, ok := got.(json.RawMessage); !ok || !strings.Contains(string(raw), `"status":"success"`) {
 		t.Errorf("got %v", got)
 	}
-	if len(f.sql) != 1 || !strings.Contains(f.sql[0], "tags.keys") || !strings.Contains(f.sql[0], "id.1 IN (sipHash64('m'))") {
+	if len(f.sql) != 1 || !strings.Contains(f.sql[0], "tags.keys") || !strings.Contains(f.sql[0], "metric_name = 'm'") {
 		t.Errorf("sql = %v", f.sql)
 	}
 	p.labels.active = func() bool { return false }

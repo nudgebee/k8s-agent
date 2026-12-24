@@ -77,15 +77,14 @@ func TestLabelValuesSQL(t *testing.T) {
 				Selectors: [][]Matcher{mustSel(t, `a{job="x"}`), mustSel(t, `b`)}},
 			want: "SELECT DISTINCT tags['namespace'] AS v FROM timeSeriesTags(default.ts) WHERE tags['namespace'] != ''" +
 				" AND ((metric_name = 'a' AND tags['job'] = 'x') OR (metric_name = 'b'))" +
-				" AND id IN (SELECT id FROM timeSeriesTimeRanges(default.ts) WHERE id.1 IN (sipHash64('a'), sipHash64('b'))" +
-				" AND max_time >= fromUnixTimestamp64Milli(1700000000000) AND min_time <= fromUnixTimestamp64Milli(1700003600000)) ORDER BY v",
+				" AND bucket > fromUnixTimestamp64Milli(1699996400000) AND bucket <= fromUnixTimestamp64Milli(1700003600000) ORDER BY v",
 		},
 		{
 			name: "names in a window, no named metric: per metric",
 			q:    LabelValuesQuery{Table: "default.ts", Label: "__name__", Start: start, Selectors: [][]Matcher{mustSel(t, `{namespace!="kube-system"}`)}},
 			want: "SELECT DISTINCT metric_name AS v FROM timeSeriesTags(default.ts) WHERE metric_name != ''" +
 				" AND ((tags['namespace'] != 'kube-system'))" +
-				" AND sipHash64(metric_name) IN (SELECT DISTINCT id.1 FROM timeSeriesTimeRanges(default.ts) WHERE max_time >= fromUnixTimestamp64Milli(1700000000000)) ORDER BY v",
+				" AND bucket > fromUnixTimestamp64Milli(1699996400000) ORDER BY v",
 		},
 		{
 			name: "values are quoted",
@@ -135,8 +134,7 @@ func TestLabelNamesSQL(t *testing.T) {
 				Selectors: [][]Matcher{mustSel(t, `a{job="x"}`)}, Limit: 5, MaxExecution: 10 * time.Second, MaxMemory: 1000},
 			want: "SELECT arrayJoin(groupUniqArrayArray(tags.keys)) AS v FROM timeSeriesTags(default.ts)" +
 				" WHERE tags['cluster'] = 'c1' AND ((metric_name = 'a' AND tags['job'] = 'x'))" +
-				" AND id IN (SELECT id FROM timeSeriesTimeRanges(default.ts) WHERE id.1 IN (sipHash64('a'))" +
-				" AND max_time >= fromUnixTimestamp64Milli(1700000000000))" +
+				" AND bucket > fromUnixTimestamp64Milli(1699996400000)" +
 				" ORDER BY v LIMIT 5 SETTINGS max_execution_time = 10, max_memory_usage = 1000",
 		},
 	}

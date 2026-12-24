@@ -21,6 +21,10 @@ entrypoint never changes their ownership.
 {{- if or (contains "bitnami" (toString $ch.image.repository)) (contains "-debian-" (toString $ch.image.tag)) }}
 {{- fail (printf "\n\nclickhouse.image is %s/%s:%s, a Bitnami-based image. This chart runs the official ClickHouse image and its start-up differs. This usually comes from `helm upgrade --reuse-values`, which keeps the image of the earlier chart: upgrade with --reset-then-reuse-values instead, or set clickhouse.image.tag." $ch.image.registry $ch.image.repository $ch.image.tag) }}
 {{- end }}
+{{- $version := regexFind "^[0-9]+\\.[0-9]+" (toString $ch.image.tag) }}
+{{- if and $version (dig "timeseries" "enabled" false $ch) (semverCompare "<26.12" (printf "%s.0" $version)) }}
+{{- fail (printf "\n\nclickhouse.image.tag is %s, and clickhouse.timeseries needs ClickHouse 26.12 or later. `helm upgrade --reuse-values` keeps the image of the earlier chart: upgrade with --reset-then-reuse-values instead, or set clickhouse.image.tag." $ch.image.tag) }}
+{{- end }}
 {{- if or (gt (int (default 1 $ch.replicaCount)) 1) (gt (int (default 1 $ch.shards)) 1) }}
 {{- fail "\n\nclickhouse.replicaCount and clickhouse.shards must be 1: the bundled ClickHouse is a single server." }}
 {{- end }}

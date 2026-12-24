@@ -33,9 +33,9 @@ const clickhouseLabelTimeout = 30 * time.Second
 
 // clickhouseLabels answers Prometheus label-names and label-values lookups
 // from the TimeSeries table with SQL while PromQL goes to ClickHouse.
-// ClickHouse's own /api/v1/labels and /api/v1/label/<name>/values read every
-// series' label map, which on a cluster with pod churn runs out of memory
-// (see chclient.LabelValuesQuery).
+// ClickHouse's own /api/v1/labels and /api/v1/label/<name>/values hold every
+// series' label map in memory, which on a cluster with pod churn runs out for a
+// range of days (see chclient.LabelValuesQuery).
 type clickhouseLabels struct {
 	ch      *chclient.Client
 	cluster string

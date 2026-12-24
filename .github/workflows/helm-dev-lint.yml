@@ -443,8 +443,10 @@ jobs:
           assert "<enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>" in users["data"]["20_timeseries_profile.xml"]
           assert job["metadata"]["annotations"]["helm.sh/hook"] == "post-install,post-upgrade"
           script = job["spec"]["template"]["spec"]["containers"][0]["command"][-1]
-          for want in ("CREATE TABLE IF NOT EXISTS default.node_agent_ts ENGINE = TimeSeries", "PARTITION BY toDate(timestamp)", "INTERVAL 7 DAY", "ttl_only_drop_parts = 1"):
+          for want in ("CREATE TABLE IF NOT EXISTS default.node_agent_ts ENGINE = TimeSeries", "tags_bucket_step_seconds = 3600", "INTERVAL 7 DAY", "INTERVAL 8 DAY", "ttl_only_drop_parts = 1"):
               assert want in script, want
+          # Only a table from before ClickHouse 26.12 is dropped, and only once a 26.12 answers.
+          assert script.index("-lt 2612") < script.index("NOT LIKE") < script.index("DROP TABLE default.node_agent_ts") < script.index("CREATE TABLE"), script
           assert role["subjects"][0]["name"] == "nudgebee-agent-opentelemetry-collector", role["subjects"]
           # Metrics applications send over OTLP go into the same table. A processor
           # that is not defined would stop the collector from starting.
@@ -878,6 +880,13 @@ jobs:
           fi
           case "$out" in *"--reset-then-reuse-values"*) ;; *) echo "unexpected failure: $out"; exit 1 ;; esac
           echo 'ok: a Bitnami-based image is refused'
+          # The metrics table and the runner's label lookups need ClickHouse 26.12.
+          if out="$(helm template nudgebee-agent charts/nudgebee-agent --set clickhouse.timeseries.enabled=true --set clickhouse.image.tag=26.10.4-ubi9-nb-2 2>&1)"; then
+            echo "rendered clickhouse.timeseries with ClickHouse 26.10; expected it to fail"; exit 1
+          fi
+          case "$out" in *"needs ClickHouse 26.12"*) ;; *) echo "unexpected failure: $out"; exit 1 ;; esac
+          helm template nudgebee-agent charts/nudgebee-agent --set clickhouse.image.tag=26.10.4-ubi9-nb-2 >/dev/null
+          echo 'ok: clickhouse.timeseries refuses ClickHouse before 26.12'
           # A chart release alone must not restart ClickHouse: render again with
           # only the chart version changed and compare the pod templates.
           cp -r charts/nudgebee-agent /tmp/chart-next
