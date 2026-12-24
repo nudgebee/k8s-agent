@@ -35,11 +35,6 @@ data:
            then refuses to start (code 246, CORRUPTED_DATA), so a restart can
            crash-loop. -->
       <skip_binary_checksum_checks>1</skip_binary_checksum_checks>
-      <!-- Since 26.11 the server's default config hides every file it does not
-           need from itself, a shell included, where the node lets it, so
-           kubectl exec with a shell fails on some clusters and works on
-           others. The container already isolates it. -->
-      <filesystem_isolation>disabled</filesystem_isolation>
       {{- if .Values.clickhouse.metrics.enabled }}
        <!-- Prometheus metrics -->
        <prometheus>

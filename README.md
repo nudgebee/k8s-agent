@@ -146,6 +146,17 @@ once and keeps its volume, Services and passwords.
   before upgrading. With `clickhouse.timeseries.enabled`, the chart does not
   render with an older version in `clickhouse.image.tag`, which `helm upgrade
   --reuse-values` also carries over: use `--reset-then-reuse-values`.
+- **No shell in the ClickHouse container** on most clusters. ClickHouse now hides
+  every file it does not need, so `kubectl exec` finds no `bash` or `df` there.
+  `clickhouse-client` still works, for example to see the free disk space:
+
+  ```bash
+  PW=$(kubectl get secret nudgebee-agent-clickhouse -n nudgebee-agent \
+    -o jsonpath='{.data.admin-password}' | base64 -d)
+  kubectl exec -n nudgebee-agent nudgebee-agent-clickhouse-shard0-0 -- \
+    clickhouse-client --password "$PW" --query \
+    "SELECT name, formatReadableSize(free_space), formatReadableSize(total_space) FROM system.disks"
+  ```
 
 ### Upgrading from 0.1.32 or earlier
 

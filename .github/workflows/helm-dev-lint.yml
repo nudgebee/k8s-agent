@@ -864,8 +864,6 @@ jobs:
           assert ports == {"http": 8123, "tcp": 9000, "tcp-mysql": 9004, "tcp-postgresql": 9005, "http-intersrv": 9009, "http-metrics": 8001}, ports
           assert docs[("Service", "nudgebee-agent-clickhouse-headless")]["spec"]["clusterIP"] == "None"
           paths = docs[("ConfigMap", "nudgebee-agent-clickhouse")]["data"]["10_storage_paths.xml"]
-          # Otherwise kubectl exec finds no shell in the ClickHouse container.
-          assert "<filesystem_isolation>disabled<" in docs[("ConfigMap", "nudgebee-agent-clickhouse")]["data"]["00_default_overrides.xml"]
           for want in ("<path>/bitnami/clickhouse/data/</path>", "<tmp_path>/bitnami/clickhouse/data/tmp/</tmp_path>",
                        "<user_files_path>/bitnami/clickhouse/data/user_files/</user_files_path>",
                        "<format_schema_path>/bitnami/clickhouse/data/format_schemas/</format_schema_path>",
