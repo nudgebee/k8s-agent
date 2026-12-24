@@ -12,6 +12,49 @@ entries:
       charts.openshift.io/provider: NudgeBee
       charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
     apiVersion: v2
+    appVersion: 0.1.35-rc-9
+    created: "2026-12-24T15:04:38.683082767Z"
+    dependencies:
+    - condition: opentelemetry-collector.enabled
+      name: opentelemetry-collector
+      repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+      version: 0.171.1
+    description: NudgeBee Kubernetes agent — connects your cluster to the NudgeBee
+      backend for observability, cost, and incident automation.
+    digest: 0ec3444c8f5c6a81a6e55cb18a09ec3da7a0f1a139ab962bc3b3421a677dacf9
+    home: https://github.com/nudgebee/k8s-agent
+    icon: https://docs.nudgebee.com/img/logo.svg
+    keywords:
+    - kubernetes
+    - observability
+    - opentelemetry
+    - monitoring
+    - clickhouse
+    - kubewatch
+    - sre
+    kubeVersion: '>=1.24.0-0'
+    maintainers:
+    - email: support@nudgebee.com
+      name: NudgeBee
+      url: https://nudgebee.com
+    name: nudgebee-agent
+    sources:
+    - https://github.com/nudgebee/k8s-agent
+    type: application
+    urls:
+    - https://github.com/nudgebee/k8s-agent/releases/download/nudgebee-agent-0.1.35-rc-9/nudgebee-agent-0.1.35-rc-9.tgz
+    version: 0.1.35-rc-9
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/links: |
+        - name: Documentation
+          url: https://docs.nudgebee.com/docs/installation/agent/installation/
+        - name: Source
+          url: https://github.com/nudgebee/k8s-agent
+      charts.openshift.io/name: NudgeBee Agent
+      charts.openshift.io/provider: NudgeBee
+      charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
+    apiVersion: v2
     appVersion: 0.1.35-rc-8
     created: "2026-12-24T08:15:20.723170719Z"
     dependencies:
@@ -8298,4 +8341,4 @@ entries:
     urls:
     - https://nudgebee.github.io/k8s-agent/nudgebee-agent-0.0.0.tgz
     version: 0.0.0
-generated: "2026-12-24T08:15:20.723933446Z"
+generated: "2026-12-24T15:04:38.683837149Z"
