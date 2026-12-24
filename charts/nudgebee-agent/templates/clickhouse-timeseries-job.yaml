@@ -7,16 +7,16 @@ refuses writes to a missing table.
 Same image, Secret and shape as clickhouse-schema-upgrade-job.yaml. The table
 is created with IF NOT EXISTS, so the Job does nothing once it exists.
 
-After a fresh install ClickHouse may still be starting, so the Job waits for
-it. Helm waits for this hook up to --timeout (5m by default) and fails the
-install or upgrade when the hook fails, so a ClickHouse that is not up within
-about 4 minutes is not an error: the Job exits 0 and says so, and the next
-upgrade creates the table. A failing CREATE fails the Job.
+After a fresh install ClickHouse may still be starting, and during an upgrade
+the pod of the earlier ClickHouse may still answer, so the Job waits for a
+ClickHouse 26.12 or later. Helm waits for this hook up to --timeout (5m by
+default) and fails the install or upgrade when the hook fails, so a ClickHouse
+that is not up within about 4 minutes is not an error: the Job exits 0 and says
+so, and the next upgrade creates the table. A failing CREATE fails the Job.
 
-It then gives the table's inner tags and timeranges tables a TTL, once: see
-the comment above those statements. That step is housekeeping, so a failure
-there is logged and the Job still exits 0: it does not fail the upgrade, and
-the next upgrade tries again.
+A table from before ClickHouse 26.12 is dropped, with its up to 7 days of
+metrics, and created again: only a new table stores the labels by hour (see the
+CREATE below), and ClickHouse cannot convert one.
 */}}
 {{- if and (include "nudgebee-agent.clickhouse.installed" .) (dig "timeseries" "enabled" false .Values.clickhouse) }}
 {{- $chFullname := include "nudgebee-agent.clickhouse.servicename" . }}
@@ -71,67 +71,50 @@ spec:
             - -ec
             - |
               cc() { clickhouse-client --host "$CH_HOST" --user "$CH_USER" --password "$CH_PASSWORD" "$@"; }
+              # 2612 for ClickHouse 26.12, 0 while it does not answer.
+              version() { cc --query "SELECT toUInt32(splitByChar('.', version())[1]) * 100 + toUInt32(splitByChar('.', version())[2])" 2>/dev/null || echo 0; }
               for i in $(seq 1 48); do
-                cc --query "SELECT 1" >/dev/null 2>&1 && break
-                echo "waiting for clickhouse ($i/48)..."; sleep 5
+                [ "$(version)" -ge 2612 ] && break
+                echo "waiting for clickhouse 26.12 ($i/48)..."; sleep 5
               done
-              if ! cc --query "SELECT 1" >/dev/null; then
-                echo "clickhouse is not reachable yet; default.node_agent_ts is not created. The next helm upgrade creates it."
+              if [ "$(version)" -lt 2612 ]; then
+                echo "no clickhouse 26.12 or later is reachable yet; default.node_agent_ts is not created. The next helm upgrade creates it."
                 exit 0
               fi
-              # TimeSeries tables are experimental in ClickHouse 26.10; the
-              # setting is needed to create one, not to use it.
+
+              # Tables made before 26.12 keep one row of labels per series with
+              # no time, so every query reads the labels of every series the
+              # table has ever held. ClickHouse writes tags_bucket_step_seconds
+              # into the definition of each table that keeps them by time.
+              old=$(cc --query "SELECT count() FROM system.tables
+                WHERE database = 'default' AND name = 'node_agent_ts' AND create_table_query NOT LIKE '%tags_bucket_step_seconds%'")
+              if [ "$old" != 0 ]; then
+                echo "default.node_agent_ts is from before clickhouse 26.12: replacing it with an empty table."
+                # 0: the size limit on DROP does not apply.
+                cc --max_table_size_to_drop=0 --max_partition_size_to_drop=0 --query "DROP TABLE default.node_agent_ts SYNC"
+              fi
+
+              # tags_bucket_step_seconds: a series' labels are stored once for
+              # each hour it has samples in, and a query reads the hours of its
+              # time range only. With ClickHouse's default of a day, a 5m query
+              # reads every pod of the day.
+              # A day of labels goes a day after the samples it names: ClickHouse
+              # does not find samples without their labels.
+              # TimeSeries tables are experimental; the setting is needed to
+              # create one, not to use it.
               cc --allow_experimental_time_series_table=1 --query "
                 CREATE TABLE IF NOT EXISTS default.node_agent_ts ENGINE = TimeSeries
-                  SAMPLES ENGINE = MergeTree
-                    PARTITION BY toDate(timestamp)
-                    ORDER BY (id, timestamp)
-                    TTL toDateTime(timestamp) + INTERVAL 7 DAY
+                  SETTINGS tags_bucket_step_seconds = 3600
+                  SAMPLES INNER ENGINE = AggregatingMergeTree
+                    PARTITION BY toDate(bucket, 'UTC')
+                    ORDER BY (id, bucket)
+                    TTL toDateTime(bucket, 'UTC') + INTERVAL 7 DAY
+                    SETTINGS ttl_only_drop_parts = 1
+                  TAGS INNER ENGINE = ReplacingMergeTree
+                    PARTITION BY toDate(bucket, 'UTC')
+                    PRIMARY KEY (bucket, metric_name)
+                    ORDER BY (bucket, metric_name, id)
+                    TTL toDateTime(bucket, 'UTC') + INTERVAL 8 DAY
                     SETTINGS ttl_only_drop_parts = 1"
               echo "default.node_agent_ts is in place."
-
-              # The engine keeps a series' tags and timeranges rows after its
-              # samples expire, so every pod that ever ran stays in them and
-              # label lookups scan dead series until they run out of memory.
-              # Drop a series 8 days after its last write: the 7 days of
-              # samples above plus a day.
-              #
-              # tags has no time column, so last_seen is added. It fills itself
-              # on every write, and the engine rewrites a live series' tags row
-              # at least once an hour (tags_deduplication_cache_expiration_seconds),
-              # so it stays fresh while the series is alive.
-              #
-              # The TTL is not applied to the tags rows already there: that
-              # rewrites every tags part at once, and rebuilding a part's text
-              # index needs more memory than a ClickHouse with millions of
-              # series has. Those rows get last_seen when their part next
-              # merges and expire 8 days later, one part at a time; a part that
-              # never merges again keeps them until a one-off cleanup.
-              #
-              # Each table is altered only while it has no TTL, so later
-              # upgrades send nothing. On timeranges ClickHouse deletes the
-              # dead rows in the background straight away.
-              #
-              # Every step ends in "|| skip": under -e a failure inside a
-              # command substitution or a [ ] test can pass unnoticed, and a
-              # failure here must not fail the upgrade.
-              skip() { echo "dead series do not expire yet: $1 failed. The next helm upgrade tries again."; exit 0; }
-              uuid=$(cc --query "SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'node_agent_ts'") || skip "reading the table's uuid"
-              has_ttl() {
-                cc --query "SELECT count() FROM system.tables
-                  WHERE database = 'default' AND name = '.inner_id.$1.$uuid' AND engine_full LIKE '% TTL %'"
-              }
-              tags_ttl=$(has_ttl tags) || skip "checking the tags TTL"
-              ranges_ttl=$(has_ttl timeranges) || skip "checking the timeranges TTL"
-              if [ "$tags_ttl" = 0 ]; then
-                tags="default.\`.inner_id.tags.$uuid\`"
-                cc --query "ALTER TABLE $tags ADD COLUMN IF NOT EXISTS last_seen DateTime DEFAULT now()" || skip "adding tags.last_seen"
-                cc --query "ALTER TABLE $tags MODIFY TTL last_seen + INTERVAL 8 DAY
-                              SETTINGS materialize_ttl_after_modify = 0" || skip "setting the tags TTL"
-                echo "tags: series expire 8 days after their last write."
-              fi
-              if [ "$ranges_ttl" = 0 ]; then
-                cc --query "ALTER TABLE default.\`.inner_id.timeranges.$uuid\` MODIFY TTL toDateTime(max_time) + INTERVAL 8 DAY" || skip "setting the timeranges TTL"
-                echo "timeranges: series not written for 8 days now expire."
-              fi
 {{- end }}

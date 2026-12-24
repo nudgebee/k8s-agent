@@ -130,14 +130,31 @@ An upgrade with `--reuse-values` keeps the earlier release's
 kubewatch on purpose, set `runner.k8sWatch.enabled=false`. That fallback is
 deprecated and will be removed in a later release.
 
+### Upgrading to ClickHouse 26.12
+
+This chart moves ClickHouse from 26.10 to 26.12. The ClickHouse pod restarts
+once and keeps its volume, Services and passwords.
+
+- **One-way.** Once 26.12 has written to the volume, 26.10 cannot start on it.
+  Snapshot the ClickHouse volume before upgrading, and roll back by restoring
+  the snapshot, not with `helm rollback` alone.
+- **Metrics in ClickHouse start again** (only with
+  `clickhouse.timeseries.enabled`). The upgrade replaces the metrics table with
+  an empty one, so PromQL over ClickHouse has no metrics from before it: at most
+  7 days, the table's retention. Logs and traces are kept.
+- **Mirrored images.** Mirror `ghcr.io/nudgebee/clickhouse:26.12.5-ubi9-nb-1`
+  before upgrading. With `clickhouse.timeseries.enabled`, the chart does not
+  render with an older version in `clickhouse.image.tag`, which `helm upgrade
+  --reuse-values` also carries over: use `--reset-then-reuse-values`.
+
 ### Upgrading from 0.1.32 or earlier
 
 Charts up to 0.1.32 ran ClickHouse 24.12 from the Bitnami subchart. Later charts
-run ClickHouse 26.10 on Red Hat UBI 9, on the same StatefulSet and the same
+run ClickHouse 26 on Red Hat UBI 9, on the same StatefulSet and the same
 volume: an upgrade restarts the ClickHouse pod once and keeps its data, its
 Services and its password.
 
-**The ClickHouse upgrade is one-way.** Once 26.10 has written to the volume,
+**The ClickHouse upgrade is one-way.** Once ClickHouse 26 has written to the volume,
 24.12 cannot start on it, so `helm rollback` or an older image tag does not
 bring it back. Snapshot the ClickHouse volume before upgrading, and roll back by
 restoring the snapshot.
@@ -160,7 +177,7 @@ before anything is applied, so it puts no data at risk.
 Before you upgrade:
 
 - **Mirrored images.** The ClickHouse StatefulSet and the pre-upgrade schema
-  job both use `ghcr.io/nudgebee/clickhouse:26.10.4-ubi9-nb-2`. If you pull from
+  job both use `ghcr.io/nudgebee/clickhouse:26.12.5-ubi9-nb-1`. If you pull from
   a private mirror, mirror that image first and point `clickhouse.image` at it,
   or the upgrade stops at the pre-upgrade hook. Mirror the collector image,
   `ghcr.io/nudgebee/opentelemetry-collector-contrib:0.164.0-nb2`, as well and

@@ -953,14 +953,15 @@ clickhouse:
   enabled: true
   # The official ClickHouse binaries on Red Hat UBI 9
   # (nudgebee/nudgebee: deploy/kubernetes/nudgebee-mirrors/clickhouse-ubi).
-  # 26.10 reads a data volume that 24.12 (earlier charts) wrote, but 24.12
-  # cannot read one that 26.10 has written. Snapshot the volume before
+  # A newer ClickHouse reads a data volume that an older one (earlier charts:
+  # 26.10, before that 24.12) wrote, but not the other way round: once 26.12
+  # has written to it, an older one does not start. Snapshot the volume before
   # upgrading, and roll back by restoring the snapshot, not by setting an
   # older tag.
   image:
     registry: ghcr.io
     repository: nudgebee/clickhouse
-    tag: 26.10.4-ubi9-nb-2
+    tag: 26.12.5-ubi9-nb-1
     # Secrets for pulling the image from a private registry, as secret names
     # or {name: ...} entries. Used by the ClickHouse pod and the schema job.
     pullSecrets: []
@@ -1096,7 +1097,9 @@ clickhouse:
   # and the table takes disk. When on:
   # - ClickHouse serves Prometheus remote write and PromQL queries under
   #   /prometheus/api/v1 on its HTTP port;
-  # - a Job after each install and upgrade creates the table (7-day TTL);
+  # - a Job after each install and upgrade creates the table (7-day TTL). It
+  #   needs ClickHouse 26.12, and replaces a table made by an earlier chart with
+  #   an empty one;
   # - the collector scrapes this release's node agents and remote-writes the
   #   metrics the service map reads, plus container CPU and memory under the
   #   kubelet's names (container_cpu_usage_seconds_total,
