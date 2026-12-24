@@ -383,6 +383,12 @@ type Config struct {
 	// container logs into that ClickHouse. Set by the chart from that switch
 	// only (CLICKHOUSE_LOGS_COLLECTED), and reported as clickhouseLogsCollected.
 	ClickHouseLogsCollected bool
+	// ClickHouseLogsLabelProjection is CLICKHOUSE_LOGS_LABEL_PROJECTION, as set:
+	// the runner keeps the label projection on the logs table when it is "true",
+	// drops it for any other value, and leaves the table alone when it is unset
+	// (clickhouse.ParseLogLabelProjection). The chart sets "true" for the
+	// ClickHouse it bundles; an operator turns it off in additional_env_vars.
+	ClickHouseLogsLabelProjection string
 
 	// ClickHouseDiskAlertsEnabled makes the runner read the bundled ClickHouse's
 	// system.disks and raise ClickHouseDiskFilling / ClickHouseDiskAlmostFull
@@ -558,26 +564,27 @@ func FromEnv() (*Config, error) {
 		// copies are namespaced to the scanner namespace and owned by the scan Job,
 		// so they are GC'd with it. Set to false to keep the agent from reading any
 		// registry credential; readOnly installs force it off via the chart.
-		ScannerAutoCopyPullSecrets: envBool("SCANNER_AUTO_COPY_PULL_SECRETS", true),
-		MutateEnabled:              envBool("MUTATE_ENABLED", false),
-		AlertManagerURL:            os.Getenv("ALERTMANAGER_URL"),
-		VMAlertEnabled:             envBool("VMALERT_ENABLED", false),
-		VMAlertURL:                 os.Getenv("VMALERT_URL"),
-		GCPEnabled:                 envBool("GCP_ENABLED", false),
-		GCPProjectID:               os.Getenv("GCP_PROJECT_ID"),
-		ClickHouseEnabled:          envBool("CLICKHOUSE_ENABLED", true),
-		ClickHouseHost:             os.Getenv("CLICKHOUSE_HOST"),
-		ClickHousePort:             envInt("CLICKHOUSE_PORT", 8123),
-		ClickHouseUser:             os.Getenv("CLICKHOUSE_USER"),
-		ClickHousePassword:         os.Getenv("CLICKHOUSE_PASSWORD"),
-		ClickHouseDB:               cmp(os.Getenv("CLICKHOUSE_DB"), "default"),
-		ClickHouseSSL:              envBool("CLICKHOUSE_SSL_ENABLED", false),
-		ServiceMapSource:           cmp(os.Getenv("SERVICE_MAP_SOURCE"), "prometheus"),
-		ServiceMapInventory:        cmp(os.Getenv("SERVICE_MAP_INVENTORY"), "prometheus"),
-		ClickHouseLogsTable:        cmp(os.Getenv("CLICKHOUSE_LOGS_TABLE"), "otel_logs"),
-		ClickHouseLogsCollected:    envBool("CLICKHOUSE_LOGS_COLLECTED", false),
-		ClickHouseReaderUser:       os.Getenv("CLICKHOUSE_READER_USER"),
-		ClickHouseReaderPassword:   cmp(os.Getenv("CLICKHOUSE_READER_PASSWORD"), os.Getenv("CLICKHOUSE_PASSWORD")),
+		ScannerAutoCopyPullSecrets:    envBool("SCANNER_AUTO_COPY_PULL_SECRETS", true),
+		MutateEnabled:                 envBool("MUTATE_ENABLED", false),
+		AlertManagerURL:               os.Getenv("ALERTMANAGER_URL"),
+		VMAlertEnabled:                envBool("VMALERT_ENABLED", false),
+		VMAlertURL:                    os.Getenv("VMALERT_URL"),
+		GCPEnabled:                    envBool("GCP_ENABLED", false),
+		GCPProjectID:                  os.Getenv("GCP_PROJECT_ID"),
+		ClickHouseEnabled:             envBool("CLICKHOUSE_ENABLED", true),
+		ClickHouseHost:                os.Getenv("CLICKHOUSE_HOST"),
+		ClickHousePort:                envInt("CLICKHOUSE_PORT", 8123),
+		ClickHouseUser:                os.Getenv("CLICKHOUSE_USER"),
+		ClickHousePassword:            os.Getenv("CLICKHOUSE_PASSWORD"),
+		ClickHouseDB:                  cmp(os.Getenv("CLICKHOUSE_DB"), "default"),
+		ClickHouseSSL:                 envBool("CLICKHOUSE_SSL_ENABLED", false),
+		ServiceMapSource:              cmp(os.Getenv("SERVICE_MAP_SOURCE"), "prometheus"),
+		ServiceMapInventory:           cmp(os.Getenv("SERVICE_MAP_INVENTORY"), "prometheus"),
+		ClickHouseLogsTable:           cmp(os.Getenv("CLICKHOUSE_LOGS_TABLE"), "otel_logs"),
+		ClickHouseLogsCollected:       envBool("CLICKHOUSE_LOGS_COLLECTED", false),
+		ClickHouseLogsLabelProjection: os.Getenv("CLICKHOUSE_LOGS_LABEL_PROJECTION"),
+		ClickHouseReaderUser:          os.Getenv("CLICKHOUSE_READER_USER"),
+		ClickHouseReaderPassword:      cmp(os.Getenv("CLICKHOUSE_READER_PASSWORD"), os.Getenv("CLICKHOUSE_PASSWORD")),
 
 		ClickHouseDiskAlertsEnabled: envBool("CLICKHOUSE_DISK_ALERTS_ENABLED", false),
 		ClickHouseStatefulSet:       os.Getenv("CLICKHOUSE_STATEFULSET"),

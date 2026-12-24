@@ -1497,6 +1497,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 				clickhouseStatus, clickhouseErr := probeClickhouse(probeCtx, probeClient, clickhouseHost, clickhousePort)
 				// The admin client, not query_data's: see clickhouseLogsStatus.
 				chLogsPresent, chLogsErr, chLogsTable := clickhouseLogsStatus(probeCtx, ch, cfg.ClickHouseLogsDatabase, cfg.ClickHouseLogsTable)
+				logLabelProjectionKeeper.start(ch, cfg, chLogsPresent, logger)
 				promConnected, promErr := prometheusConnected(probeCtx, promClient, logger)
 				return telemetry.Datasources{
 					PrometheusURL:              promClient.URL(),

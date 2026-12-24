@@ -87,4 +87,18 @@ refuses every scan with node access.
 | `vmalert.enabled` | `false` | Evaluate the alert rules on the bundled ClickHouse, for clusters without Prometheus. Needs `clickhouse.timeseries.enabled`. All default rules except `HighErrorCriticalLogs`, which needs more memory than vmalert's ClickHouse user has |
 | `tests.image` | UBI 9 minimal | Image of the `helm test` pod |
 
+### Log label projection
+
+On the bundled ClickHouse the runner adds a projection, `nb_labels_v1`, to the logs table. It is an hourly summary of the Kubernetes labels (namespace, workload, pod, container, node, stream, file), which the Logs page reads to list a label's values instead of reading every log line. ClickHouse fills it as logs arrive; logs written before it existed are still read the slow way until they expire.
+
+To remove it, set the runner variable with `--set-string` (a plain `--set` renders `false` unquoted, which Kubernetes refuses as an env value):
+
+```sh
+helm upgrade nudgebee-agent nudgebee-agent/nudgebee-agent -n nudgebee-agent --reset-then-reuse-values \
+  --set 'runner.additional_env_vars[0].name=CLICKHOUSE_LOGS_LABEL_PROJECTION' \
+  --set-string 'runner.additional_env_vars[0].value=false'
+```
+
+If `runner.additional_env_vars` already has entries, use the next free index instead of `0`, or the first entry is replaced. The runner then drops the projection within a minute. Any value other than `true` drops it. The runner does not touch a ClickHouse set with `CLICKHOUSE_HOST`; there, run `ALTER TABLE otel_logs ADD PROJECTION nb_labels_v1 (…)` with the statement in `runner/pkg/clickhouse/projection.go` if you want it.
+
 All settings are in `values.yaml`. Full guide: <https://docs.nudgebee.com/docs/installation/agent/installation/>
