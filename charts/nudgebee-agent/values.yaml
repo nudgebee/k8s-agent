@@ -983,6 +983,15 @@ clickhouse:
     # Use a Secret you manage instead. The chart then creates no Secret.
     existingSecret: ""
     existingSecretKey: ""     # default: admin-password
+    # Give the limited ClickHouse users (clickhouse.reader and vmalert) their own
+    # passwords, so a pod that holds one of them can't log in as the admin user.
+    # Turn it off only to run a runner image from before this setting, which
+    # logs the reader in with the admin password. With existingSecret, name the
+    # keys that hold the two passwords; a user without a key keeps the admin
+    # password. The passwords must not contain & or <.
+    perUserPasswords: true
+    existingSecretReaderKey: ""
+    existingSecretVmalertKey: ""
   # Pod and container security contexts. OpenShift turns both off so its SCC
   # assigns the UID (see openshift-values.yaml). Elsewhere ClickHouse runs as
   # UID 1001, the owner of the files on volumes the Bitnami image created.

@@ -110,6 +110,15 @@ spec:
                 secretKeyRef:
                   name: {{ include "nudgebee-agent.clickhouse.secretName" . }}
                   key: {{ include "nudgebee-agent.clickhouse.secretKey" . }}
+            # Always set, whether or not the users exist, so turning vmalert on
+            # doesn't restart ClickHouse.
+            {{- range $user := list "reader" "vmalert" }}
+            - name: CLICKHOUSE_{{ upper $user }}_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "nudgebee-agent.clickhouse.secretName" $ }}
+                  key: {{ include "nudgebee-agent.clickhouse.userSecretKey" (list $ $user) }}
+            {{- end }}
             {{- if $ch.metrics.enabled }}
             - name: CLICKHOUSE_METRICS_PORT
               value: "8001"

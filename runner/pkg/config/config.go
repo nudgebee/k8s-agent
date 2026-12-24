@@ -388,10 +388,13 @@ type Config struct {
 	ClickHouseStatefulSet       string
 
 	// ClickHouseReaderUser is a read-only ClickHouse user with query limits, which
-	// the chart creates in the bundled ClickHouse with the admin's password.
-	// query_data uses it; schema changes and the logs table check keep
-	// ClickHouseUser. Empty: everything uses ClickHouseUser.
-	ClickHouseReaderUser string
+	// the chart creates in the bundled ClickHouse. query_data and trace lookups
+	// use it; schema changes and the logs table check keep ClickHouseUser.
+	// Empty: everything uses ClickHouseUser. ClickHouseReaderPassword is
+	// ClickHousePassword when CLICKHOUSE_READER_PASSWORD is not set: charts from
+	// before it give both users one password.
+	ClickHouseReaderUser     string
+	ClickHouseReaderPassword string
 	// ClickHouseReaderMaxConcurrentQueries is the reader user's
 	// max_concurrent_queries_for_user. The runner runs that many of the
 	// reader's queries at once and queues the rest, so ClickHouse doesn't
@@ -560,6 +563,7 @@ func FromEnv() (*Config, error) {
 		ClickHouseLogsTable:        cmp(os.Getenv("CLICKHOUSE_LOGS_TABLE"), "otel_logs"),
 		ClickHouseLogsCollected:    envBool("CLICKHOUSE_LOGS_COLLECTED", false),
 		ClickHouseReaderUser:       os.Getenv("CLICKHOUSE_READER_USER"),
+		ClickHouseReaderPassword:   cmp(os.Getenv("CLICKHOUSE_READER_PASSWORD"), os.Getenv("CLICKHOUSE_PASSWORD")),
 
 		ClickHouseDiskAlertsEnabled: envBool("CLICKHOUSE_DISK_ALERTS_ENABLED", false),
 		ClickHouseStatefulSet:       os.Getenv("CLICKHOUSE_STATEFULSET"),

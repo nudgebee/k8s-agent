@@ -72,7 +72,11 @@ data:
       </profiles>
       <users>
         <nudgebee_reader>
-          <password from_env="CLICKHOUSE_ADMIN_PASSWORD"/>
+          <!-- optional: without the variable the user has no password element,
+               which ClickHouse refuses, keeping the users it has. Otherwise the
+               password would be empty. A pod from an earlier chart lacks the
+               variable until the upgrade restarts it. -->
+          <password from_env="CLICKHOUSE_READER_PASSWORD" optional="true"/>
           <profile>nudgebee_reader</profile>
           <quota>default</quota>
           <grants>

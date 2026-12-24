@@ -122,8 +122,7 @@ metadata:
     {{- include "nudgebee-agent.clickhouse.labels" . | nindent 4 }}
 data:
   # The admin user. Its password comes from CLICKHOUSE_ADMIN_PASSWORD (the
-  # ClickHouse Secret), as in the Bitnami image; the read-only user in
-  # clickhouse-reader-users.yaml reads the same variable.
+  # ClickHouse Secret), as in the Bitnami image.
   00_admin_user.xml: |
     <clickhouse>
       <users>
