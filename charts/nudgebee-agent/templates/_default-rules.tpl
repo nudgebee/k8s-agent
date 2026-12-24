@@ -71,85 +71,6 @@ emitted unless the install explicitly declares support. See values.yaml.
           HPA {{`{{ $labels.namespace }}`}}/{{`{{ $labels.horizontalpodautoscaler }}`}}
           has been running at max replicas for longer than 15 minutes.
         summary: HPA is running at max replicas
-    # Aggregated per destination workload, NOT per (container_id, method,
-    # path) — request path is unbounded cardinality, so the per-path form
-    # produced a separate alert per endpoint per replica.
-    #
-    # These two REPLACE the single ApplicationAPIFailures rule, which summed
-    # 4xx and 5xx into one ratio at one threshold and one severity. Measured
-    # on dev, the top firing workload was relay-server at a reported "53.7%
-    # error rate" — 100% of which was 401. Zero 5xx. A server-down page for
-    # an auth misconfiguration. The classes carry different meaning and
-    # deserve different responses:
-    #
-    #   5xx  the callee is broken. Page. 5% threshold.
-    #   4xx  callers are sending bad requests — auth, validation, wrong
-    #        route. Real signal, but never a page: warning, 20% threshold.
-    #        404 is dropped outright; scanners and probe traffic make it
-    #        permanent background noise on any internet-facing workload.
-    #
-    # Both keep the 0.1 req/s activity floor so ratios don't blow up on
-    # low-volume workloads.
-    - alert: ApplicationServerErrors
-      expr: |
-        (
-          sum by (destination_workload_namespace, destination_workload_name) (
-            rate(container_http_requests_total{ {{ $httpSel }}, status=~"5.." }[5m])
-          )
-          /
-          sum by (destination_workload_namespace, destination_workload_name) (
-            rate(container_http_requests_total{ {{ $httpSel }} }[5m])
-          )
-        ) > 0.05
-        and
-        sum by (destination_workload_namespace, destination_workload_name) (
-          rate(container_http_requests_total{ {{ $httpSel }} }[5m])
-        ) > 0.1
-      for: 10m
-{{- with $keepFiringFor }}
-      keep_firing_for: {{ . }}
-{{- end }}
-      annotations:
-        summary: >-
-          High 5xx rate for {{`{{ $labels.destination_workload_name }}`}}
-          in {{`{{ $labels.destination_workload_namespace }}`}}
-        description: >-
-          HTTP 5xx rate exceeded 5% of total traffic.
-          Namespace: {{`{{ $labels.destination_workload_namespace }}`}}
-          Workload: {{`{{ $labels.destination_workload_name }}`}}
-          Error rate: {{`{{ $value | humanizePercentage }}`}}
-      labels:
-        severity: critical
-    - alert: ApplicationClientErrors
-      expr: |
-        (
-          sum by (destination_workload_namespace, destination_workload_name) (
-            rate(container_http_requests_total{ {{ $httpSel }}, status=~"4..", status!="404" }[5m])
-          )
-          /
-          sum by (destination_workload_namespace, destination_workload_name) (
-            rate(container_http_requests_total{ {{ $httpSel }} }[5m])
-          )
-        ) > 0.2
-        and
-        sum by (destination_workload_namespace, destination_workload_name) (
-          rate(container_http_requests_total{ {{ $httpSel }} }[5m])
-        ) > 0.1
-      for: 10m
-{{- with $keepFiringFor }}
-      keep_firing_for: {{ . }}
-{{- end }}
-      annotations:
-        summary: >-
-          High 4xx rate for {{`{{ $labels.destination_workload_name }}`}}
-          in {{`{{ $labels.destination_workload_namespace }}`}}
-        description: >-
-          HTTP 4xx rate (excluding 404) exceeded 20% of total traffic.
-          Namespace: {{`{{ $labels.destination_workload_namespace }}`}}
-          Workload: {{`{{ $labels.destination_workload_name }}`}}
-          Error rate: {{`{{ $value | humanizePercentage }}`}}
-      labels:
-        severity: warning
     # Fires when a pod has been in Terminating state for >30 minutes — that
     # is 60x the Kubernetes default terminationGracePeriodSeconds (30s), well
     # past any legitimate graceful termination. max_over_time smooths across
@@ -176,6 +97,89 @@ emitted unless the install explicitly declares support. See values.yaml.
       annotations:
         summary: Pod stuck in terminating state
         description: "Pod {{`{{ $labels.namespace }}`}}/{{`{{ $labels.pod }}`}} blocked in Terminating state for over 30 minutes."
+# Their own group, evaluated every 2m by vmalert: ClickHouse's Prometheus API
+# reads every stored series of the metric for each evaluation, live or not (4s
+# for 2M series), and the rules wait 10m before firing anyway.
+- name: kubernetes-apps-http
+{{- if $vmalert }}
+  interval: 2m
+{{- end }}
+  rules:
+    # Aggregated per destination workload, NOT per (container_id, method,
+    # path) — request path is unbounded cardinality, so the per-path form
+    # produced a separate alert per endpoint per replica.
+    #
+    # These two REPLACE the single ApplicationAPIFailures rule, which summed
+    # 4xx and 5xx into one ratio at one threshold and one severity. Measured
+    # on dev, the top firing workload was relay-server at a reported "53.7%
+    # error rate" — 100% of which was 401. Zero 5xx. A server-down page for
+    # an auth misconfiguration. The classes carry different meaning and
+    # deserve different responses:
+    #
+    #   5xx  the callee is broken. Page. 5% threshold.
+    #   4xx  callers are sending bad requests — auth, validation, wrong
+    #        route. Real signal, but never a page: warning, 20% threshold.
+    #        404 is dropped outright; scanners and probe traffic make it
+    #        permanent background noise on any internet-facing workload.
+    #
+    # Both keep the 0.1 req/s activity floor so ratios don't blow up on
+    # low-volume workloads. The floor filters the divisor, so the requests are
+    # read once for both: every selector here reads the labels of all of the
+    # metric's series.
+    - alert: ApplicationServerErrors
+      expr: |
+        sum by (destination_workload_namespace, destination_workload_name) (
+          rate(container_http_requests_total{ {{ $httpSel }}, status=~"5.." }[5m])
+        )
+        /
+        (
+          sum by (destination_workload_namespace, destination_workload_name) (
+            rate(container_http_requests_total{ {{ $httpSel }} }[5m])
+          ) > 0.1
+        )
+        > 0.05
+      for: 10m
+{{- with $keepFiringFor }}
+      keep_firing_for: {{ . }}
+{{- end }}
+      annotations:
+        summary: >-
+          High 5xx rate for {{`{{ $labels.destination_workload_name }}`}}
+          in {{`{{ $labels.destination_workload_namespace }}`}}
+        description: >-
+          HTTP 5xx rate exceeded 5% of total traffic.
+          Namespace: {{`{{ $labels.destination_workload_namespace }}`}}
+          Workload: {{`{{ $labels.destination_workload_name }}`}}
+          Error rate: {{`{{ $value | humanizePercentage }}`}}
+      labels:
+        severity: critical
+    - alert: ApplicationClientErrors
+      expr: |
+        sum by (destination_workload_namespace, destination_workload_name) (
+          rate(container_http_requests_total{ {{ $httpSel }}, status=~"4..", status!="404" }[5m])
+        )
+        /
+        (
+          sum by (destination_workload_namespace, destination_workload_name) (
+            rate(container_http_requests_total{ {{ $httpSel }} }[5m])
+          ) > 0.1
+        )
+        > 0.2
+      for: 10m
+{{- with $keepFiringFor }}
+      keep_firing_for: {{ . }}
+{{- end }}
+      annotations:
+        summary: >-
+          High 4xx rate for {{`{{ $labels.destination_workload_name }}`}}
+          in {{`{{ $labels.destination_workload_namespace }}`}}
+        description: >-
+          HTTP 4xx rate (excluding 404) exceeded 20% of total traffic.
+          Namespace: {{`{{ $labels.destination_workload_namespace }}`}}
+          Workload: {{`{{ $labels.destination_workload_name }}`}}
+          Error rate: {{`{{ $value | humanizePercentage }}`}}
+      labels:
+        severity: warning
 {{- /* Left out for vmalert: through ClickHouse's Prometheus API, any query on
        container_log_messages_total reads every one of its series (container_id,
        pattern_hash and sample make them many: about 475k on a dev cluster), so

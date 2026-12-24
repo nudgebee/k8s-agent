@@ -677,7 +677,11 @@ jobs:
           # The same rules, except the log group: through ClickHouse's PromQL API
           # it can't run within vmalert's memory cap (_default-rules.tpl).
           assert any(g["name"] == "kubernetes-apps-logs" for g in prom), "log rule missing from the PrometheusRule"
-          assert yaml.safe_load(cm["data"]["rules.yaml"])["groups"] == [g for g in prom if g["name"] != "kubernetes-apps-logs"], \
+          # The HTTP group has its own interval under vmalert only.
+          groups = yaml.safe_load(cm["data"]["rules.yaml"])["groups"]
+          assert {g["name"]: g.pop("interval", None) for g in groups}["kubernetes-apps-http"] == "2m", groups
+          assert "interval" not in next(g for g in prom if g["name"] == "kubernetes-apps-http")
+          assert groups == [g for g in prom if g["name"] != "kubernetes-apps-logs"], \
               "ConfigMap rules differ from the PrometheusRule's (minus kubernetes-apps-logs)"
           spec = find(on, "Deployment", "nudgebee-agent-vmalert")["spec"]["template"]["spec"]
           args = spec["containers"][0]["args"]
@@ -697,7 +701,8 @@ jobs:
           assert "-datasource.basicAuth.username=nudgebee_vmalert" in args, args
           xml = find(on, "ConfigMap", "nudgebee-agent-clickhouse-vmalert-users")["data"]["nudgebee-vmalert.xml"]
           for want in ("<readonly>2</readonly>", "<enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>",
-                       "<max_memory_usage>300000000</max_memory_usage>", "<max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>",
+                       "<max_memory_usage>300000000</max_memory_usage>", "<max_memory_usage_for_user>600000000</max_memory_usage_for_user>",
+                       "<max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>", "<max_threads>1</max_threads>", "<max_block_size>4096</max_block_size>",
                        "<constraints>", "GRANT SELECT, CREATE TEMPORARY TABLE ON *.*", '<password from_env="CLICKHOUSE_VMALERT_PASSWORD" optional="true"/>'):
               assert want in xml, want
           assert find(off, "ConfigMap", "nudgebee-agent-clickhouse-vmalert-users") is None, "vmalert user rendered while off"

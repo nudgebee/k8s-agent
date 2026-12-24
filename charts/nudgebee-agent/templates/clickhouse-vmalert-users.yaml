@@ -9,6 +9,10 @@ tables); with readonly=1 it refuses every query. min_free_disk_bytes_to_perform_
 keeps it from writing a table with that grant (clickhouse-promql-users.yaml says
 how).
 
+A rule's memory is mostly the label maps of its metric's series, read in blocks
+by each thread. One thread and small blocks keep it low: over 2M stored series,
+an HTTP error rule peaks at 170MB instead of 400MB.
+
 vmalert mounts only this user's password (clickhouse.auth.perUserPasswords), so
 its pod can't log in as the admin user. With perUserPasswords off, or an
 existingSecret without a key for vmalert, the user shares the admin password and
@@ -41,6 +45,8 @@ data:
           <max_memory_usage>{{ $maxMemory }}</max_memory_usage>
           <max_memory_usage_for_user>{{ $maxMemoryForUser }}</max_memory_usage_for_user>
           <max_concurrent_queries_for_user>{{ int64 $v.maxConcurrentQueries }}</max_concurrent_queries_for_user>
+          <max_threads>1</max_threads>
+          <max_block_size>4096</max_block_size>
           <cancel_http_readonly_queries_on_client_close>1</cancel_http_readonly_queries_on_client_close>
           <min_free_disk_bytes_to_perform_insert>1000000000000000000</min_free_disk_bytes_to_perform_insert>
           <constraints>

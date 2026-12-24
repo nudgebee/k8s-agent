@@ -1248,7 +1248,7 @@ vmalert:
   # next to clickhouse.reader's caps: raise them with the pod's limit.
   clickhouse:
     maxMemoryUsage: 300000000         # bytes per query
-    maxMemoryUsageForUser: 400000000  # bytes for all of vmalert's queries at once
+    maxMemoryUsageForUser: 600000000  # bytes for all of vmalert's queries at once
     maxConcurrentQueries: 4
     maxExecutionTime: 25              # seconds; below evaluationInterval
   resources:
