@@ -11,6 +11,11 @@
 //	                             PromQL sent to ClickHouse (empty = no filter)
 //	KUBE_STATE_METRICS_ENABLED - serve kube-state-metrics series from the informer
 //	                             cache at /metrics/kube-state (default false)
+//	CLICKHOUSE_PROMQL_USER     - ClickHouse user PromQL and label queries run as
+//	                             (default CLICKHOUSE_USER)
+//	CLICKHOUSE_PROMQL_PASSWORD - its password (default CLICKHOUSE_PASSWORD)
+//	CLICKHOUSE_PROMQL_MAX_CONCURRENT_QUERIES - how many of those queries run at
+//	                             once; the rest wait (default 0, no limit)
 //	CLICKHOUSE_PROMQL_MAX_MEMORY - bytes one PromQL or label query may use
 //	                             in ClickHouse (default 1000000000)
 //	CLICKHOUSE_PROMQL_TIMEOUT  - how long one PromQL query may run while PromQL
@@ -400,6 +405,15 @@ type Config struct {
 	// reader's queries at once and queues the rest, so ClickHouse doesn't
 	// refuse them. 0: no limit.
 	ClickHouseReaderMaxConcurrentQueries int
+	// ClickHousePromQLUser is the ClickHouse user that PromQL and label lookups
+	// run as: the read-only user with memory and concurrency caps that the chart
+	// creates in the bundled ClickHouse, or ClickHouseUser without one.
+	ClickHousePromQLUser     string
+	ClickHousePromQLPassword string
+	// ClickHousePromQLMaxConcurrentQueries is that user's
+	// max_concurrent_queries_for_user: the runner runs that many of its queries
+	// at once and queues the rest, which ClickHouse would refuse. 0 is no limit.
+	ClickHousePromQLMaxConcurrentQueries int
 	// ClickHousePromQLMaxMemory is the max_memory_usage, in bytes, of each
 	// PromQL and label query the runner sends to ClickHouse, so a
 	// broad query cannot take the memory that inserts and the other queries
@@ -570,6 +584,12 @@ func FromEnv() (*Config, error) {
 	}
 	c.ClickHouseLogsDatabase = cmp(os.Getenv("CLICKHOUSE_LOGS_DATABASE"), c.ClickHouseDB)
 	c.ClickHouseReaderMaxConcurrentQueries = envInt("CLICKHOUSE_READER_MAX_CONCURRENT_QUERIES", 0)
+	c.ClickHousePromQLUser, c.ClickHousePromQLPassword = c.ClickHouseUser, c.ClickHousePassword
+	if u := os.Getenv("CLICKHOUSE_PROMQL_USER"); u != "" {
+		c.ClickHousePromQLUser = u
+		c.ClickHousePromQLPassword = cmp(os.Getenv("CLICKHOUSE_PROMQL_PASSWORD"), c.ClickHousePassword)
+	}
+	c.ClickHousePromQLMaxConcurrentQueries = envInt("CLICKHOUSE_PROMQL_MAX_CONCURRENT_QUERIES", 0)
 	c.ClickHousePromQLMaxMemory = DefaultClickHousePromQLMaxMemory
 	if n, err := strconv.ParseInt(os.Getenv("CLICKHOUSE_PROMQL_MAX_MEMORY"), 10, 64); err == nil && n > 0 {
 		c.ClickHousePromQLMaxMemory = n

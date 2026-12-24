@@ -441,6 +441,36 @@ func TestFromEnv_ClickHouseReaderUser(t *testing.T) {
 	}
 }
 
+// PromQL runs as CLICKHOUSE_USER, unlimited, unless the chart names a user for
+// it. That user has the admin's password when it is given none of its own.
+func TestFromEnv_ClickHousePromQLUser(t *testing.T) {
+	t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")
+	t.Setenv("NUDGEBEE_AUTH_SECRET_KEY", "secret")
+	t.Setenv("CLICKHOUSE_USER", "default")
+	t.Setenv("CLICKHOUSE_PASSWORD", "admin")
+	for _, tc := range []struct {
+		user, password, slots string
+		wantUser, wantPW      string
+		wantSlots             int
+	}{
+		{"", "", "", "default", "admin", 0},
+		{"", "own", "", "default", "admin", 0},
+		{"nudgebee_promql", "", "", "nudgebee_promql", "admin", 0},
+		{"nudgebee_promql", "own", "4", "nudgebee_promql", "own", 4},
+	} {
+		t.Setenv("CLICKHOUSE_PROMQL_USER", tc.user)
+		t.Setenv("CLICKHOUSE_PROMQL_PASSWORD", tc.password)
+		t.Setenv("CLICKHOUSE_PROMQL_MAX_CONCURRENT_QUERIES", tc.slots)
+		c, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ClickHousePromQLUser != tc.wantUser || c.ClickHousePromQLPassword != tc.wantPW || c.ClickHousePromQLMaxConcurrentQueries != tc.wantSlots {
+			t.Errorf("%+v: got user %q password %q slots %d", tc, c.ClickHousePromQLUser, c.ClickHousePromQLPassword, c.ClickHousePromQLMaxConcurrentQueries)
+		}
+	}
+}
+
 // Off unless the chart's logs.collection switch sets it.
 func TestFromEnv_ClickHouseLogsCollected(t *testing.T) {
 	t.Setenv("WEBSOCKET_RELAY_ADDRESS", "ws://relay")

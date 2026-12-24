@@ -131,6 +131,36 @@ names it.
 {{- end -}}
 
 {{/*
+"true" when the bundled ClickHouse gets the read-only user the runner sends
+PromQL and label lookups as (templates/clickhouse-promql-users.yaml): it is
+installed with clickhouse.timeseries, whose table they read, and
+clickhouse.promql.enabled. Values kept by --reuse-values from before the user
+have no clickhouse.promql; then it doesn't exist, and nothing names it.
+*/}}
+{{- define "nudgebee-agent.clickhousePromQL" -}}
+{{- $ch := default (dict) .Values.clickhouse -}}
+{{- $promql := $ch.promql -}}
+{{- if and (include "nudgebee-agent.clickhouse.installed" .) (dig "timeseries" "enabled" false $ch) (kindIs "map" $promql) (get $promql "enabled") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Bytes one PromQL query may use: clickhouse.promql.maxMemoryUsage, or a higher
+CLICKHOUSE_PROMQL_MAX_MEMORY set in runner.additional_env_vars, which was the
+only way to raise it in earlier charts.
+*/}}
+{{- define "nudgebee-agent.clickhousePromQLMaxMemory" -}}
+{{- $max := int64 .Values.clickhouse.promql.maxMemoryUsage -}}
+{{- if kindIs "slice" .Values.runner.additional_env_vars -}}
+{{- range .Values.runner.additional_env_vars -}}
+{{- if and (kindIs "map" .) (eq (toString (get . "name")) "CLICKHOUSE_PROMQL_MAX_MEMORY") -}}
+{{- $max = max $max (int64 (get . "value")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $max -}}
+{{- end -}}
+
+{{/*
 The cluster's container-log collection mode (logs.collection), validated:
 "none" (default) or "node-agent". One mode per cluster, so no second source
 double-ingests. The runner reports clickhouseLogsCollected from it, so the
@@ -455,6 +485,30 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     {{- end }}
     {{- end }}
     {{- /*
+    PromQL and label lookups that go to ClickHouse run as the user
+    templates/clickhouse-promql-users.yaml creates, under the same conditions as
+    the reader above.
+    */}}
+    {{- if and (include "nudgebee-agent.clickhousePromQL" .) (not (has "CLICKHOUSE_HOST" $envVarNames)) (not (has "CLICKHOUSE_PROMQL_USER" $envVarNames)) }}
+    - name: CLICKHOUSE_PROMQL_USER
+      value: nudgebee_promql
+    {{- if not (has "CLICKHOUSE_PROMQL_PASSWORD" $envVarNames) }}
+    - name: CLICKHOUSE_PROMQL_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: {{ include "nudgebee-agent.clickhouse.secretName" . }}
+          key: {{ include "nudgebee-agent.clickhouse.userSecretKey" (list . "promql") }}
+    {{- end }}
+    {{- if not (has "CLICKHOUSE_PROMQL_MAX_CONCURRENT_QUERIES" $envVarNames) }}
+    - name: CLICKHOUSE_PROMQL_MAX_CONCURRENT_QUERIES
+      value: {{ int64 .Values.clickhouse.promql.maxConcurrentQueries | quote }}
+    {{- end }}
+    {{- if not (has "CLICKHOUSE_PROMQL_MAX_MEMORY" $envVarNames) }}
+    - name: CLICKHOUSE_PROMQL_MAX_MEMORY
+      value: {{ include "nudgebee-agent.clickhousePromQLMaxMemory" . | quote }}
+    {{- end }}
+    {{- end }}
+    {{- /*
     No Prometheus evaluates the ClickHouse disk rules: the runner reads the bundled
     ClickHouse's system.disks and raises them itself. Not when an operator points
     CLICKHOUSE_HOST elsewhere, whose disk is not this chart's to watch, nor when
@@ -772,7 +826,7 @@ admin-password
 
 {{/*
 The key in that Secret with the password of a limited ClickHouse user. Takes
-(list <root> <user>), user being "reader" or "vmalert". It is the admin
+(list <root> <user>), user being "reader", "vmalert" or "promql". It is the admin
 password's key, as in earlier charts, when:
 - clickhouse.auth.perUserPasswords is off, or missing because --reuse-values
   kept the values (and so the runner image, which knows only the shared

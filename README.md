@@ -187,12 +187,13 @@ Before you upgrade:
   change the password (the Bitnami image used to re-apply it on every start).
   To change the password, update `admin-password` in that Secret (or in your
   `clickhouse.auth.existingSecret`), then restart the ClickHouse pod, the
-  runner and the OpenTelemetry collector, which read it at start. The read-only
-  and vmalert users have their own passwords in the same Secret
-  (`reader-password`, `vmalert-password`); after changing one, restart the
-  ClickHouse pod and the runner. With your own Secret they share the admin
-  password until you set `clickhouse.auth.existingSecretReaderKey` and
-  `clickhouse.auth.existingSecretVmalertKey`.
+  runner and the OpenTelemetry collector, which read it at start. The read-only,
+  vmalert and PromQL users have their own passwords in the same Secret
+  (`reader-password`, `vmalert-password`, `promql-password`); after changing
+  one, restart the ClickHouse pod and the runner. With your own Secret they
+  share the admin password until you set `clickhouse.auth.existingSecretReaderKey`,
+  `clickhouse.auth.existingSecretVmalertKey` and
+  `clickhouse.auth.existingSecretPromqlKey`.
 - **OpenShift.** The upgrade has been checked by rendering only; try it on a
   non-production OpenShift cluster first.
 

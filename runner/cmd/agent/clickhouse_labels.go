@@ -176,7 +176,9 @@ var readAPIPathRe = regexp.MustCompile(`^/api/v1/(query|query_range|series|label
 
 // clickhouseProxy serves the /prometheus-v2 proxy while PromQL goes to
 // ClickHouse: label names and values from SQL, everything else forwarded to
-// ClickHouse's Prometheus API as the ClickHouse user, with the query limits.
+// ClickHouse's Prometheus API as the PromQL user, with the query limits. The
+// URL may carry ClickHouse settings: the caps the chart puts on that user are
+// what they can't get past.
 // The Grafana proxy can't go there: it sends Grafana's credentials and
 // PROMETHEUS_HEADERS.
 type clickhouseProxy struct {
@@ -192,7 +194,7 @@ func (p *clickhouseProxy) handle(ctx context.Context, r *dispatch.GrafanaRequest
 		return textResponse(http.StatusBadRequest, "invalid request URL")
 	}
 	// Read API only. ClickHouse's /prometheus handler also takes remote
-	// write, and the agent's ClickHouse user can insert.
+	// write, and without the chart's PromQL user this one can insert.
 	method := strings.ToUpper(r.Method)
 	if method == "" {
 		method = http.MethodGet

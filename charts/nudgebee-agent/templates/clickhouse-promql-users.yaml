@@ -1,0 +1,81 @@
+{{- /*
+The read-only ClickHouse user the runner sends PromQL and label lookups as while
+they go to ClickHouse (clickhouse.promql in values.yaml), mounted into the
+bundled ClickHouse's users.d by templates/clickhouse-statefulset.yaml. Its caps
+keep a burst of PromQL from taking the memory and CPU the collector's inserts
+need. A query can lower them but neither raise them nor set 0 (unlimited), which
+also holds for settings a caller puts in a /prometheus-v2 URL.
+
+The Prometheus query API needs readonly=2 and CREATE TEMPORARY TABLE (it stages
+data in temporary tables), and label lookups read the timeSeriesTags table
+function, which needs the same grant. That grant alone would also let the user
+write to a TimeSeries table with INSERT INTO FUNCTION timeSeriesSamples(...),
+which ClickHouse 26.10 runs without asking for INSERT. So the profile pins
+min_free_disk_bytes_to_perform_insert to 1 EB: an insert into any table on disk
+needs that much free space, and is refused. Temporary tables are in memory and
+don't need it. The setting in bytes, not the ratio: a merge_tree setting of the
+same name wins over the user's, and clickhouse.extraOverrides sets the ratio.
+
+The caps follow a CLICKHOUSE_PROMQL_MAX_MEMORY set in runner.additional_env_vars
+(nudgebee-agent.clickhousePromQLMaxMemory): ClickHouse refuses a query that asks
+for more than the cap, so a release that raised it that way would otherwise lose
+PromQL on upgrade.
+
+ClickHouse reloads this file when it changes, so changed caps need no ClickHouse
+restart.
+*/}}
+{{- if include "nudgebee-agent.clickhousePromQL" . }}
+{{- $q := .Values.clickhouse.promql }}
+{{- $maxMemory := include "nudgebee-agent.clickhousePromQLMaxMemory" . | int64 }}
+{{- $maxMemoryForUser := max (int64 $q.maxMemoryUsageForUser) $maxMemory }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nudgebee-agent.clickhouse.servicename" . }}-promql-users
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "nudgebee-agent.labels" . | nindent 4 }}
+data:
+  nudgebee-promql.xml: |
+    <clickhouse>
+      <profiles>
+        <nudgebee_promql>
+          <readonly>2</readonly>
+          <!-- What the runner reads label lookups with: 64-bit integers quoted
+               in JSON, as for the other users. -->
+          <output_format_json_quote_64bit_integers>1</output_format_json_quote_64bit_integers>
+          <enable_time_series_aggregate_functions>1</enable_time_series_aggregate_functions>
+          <max_execution_time>{{ int64 $q.maxExecutionTime }}</max_execution_time>
+          <max_memory_usage>{{ $maxMemory }}</max_memory_usage>
+          <max_memory_usage_for_user>{{ $maxMemoryForUser }}</max_memory_usage_for_user>
+          <max_concurrent_queries_for_user>{{ int64 $q.maxConcurrentQueries }}</max_concurrent_queries_for_user>
+          <cancel_http_readonly_queries_on_client_close>1</cancel_http_readonly_queries_on_client_close>
+          <min_free_disk_bytes_to_perform_insert>1000000000000000000</min_free_disk_bytes_to_perform_insert>
+          <constraints>
+            <min_free_disk_bytes_to_perform_insert><readonly/></min_free_disk_bytes_to_perform_insert>
+            <max_execution_time><min>1</min><max>{{ int64 $q.maxExecutionTime }}</max></max_execution_time>
+            <max_memory_usage><min>1</min><max>{{ $maxMemory }}</max></max_memory_usage>
+            <max_memory_usage_for_user><min>1</min><max>{{ $maxMemoryForUser }}</max></max_memory_usage_for_user>
+            <max_concurrent_queries_for_user><min>1</min><max>{{ int64 $q.maxConcurrentQueries }}</max></max_concurrent_queries_for_user>
+          </constraints>
+        </nudgebee_promql>
+      </profiles>
+      <users>
+        <nudgebee_promql>
+          <!-- optional: without the variable the user has no password element,
+               which ClickHouse refuses, keeping the users it has. Otherwise the
+               password would be empty. A pod from an earlier chart lacks the
+               variable until the upgrade restarts it. -->
+          <password from_env="CLICKHOUSE_PROMQL_PASSWORD" optional="true"/>
+          <profile>nudgebee_promql</profile>
+          <quota>default</quota>
+          <grants>
+            <query>GRANT SELECT, CREATE TEMPORARY TABLE ON *.*</query>
+          </grants>
+          <networks>
+            <ip>::/0</ip>
+          </networks>
+        </nudgebee_promql>
+      </users>
+    </clickhouse>
+{{- end }}

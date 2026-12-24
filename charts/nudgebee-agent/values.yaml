@@ -983,15 +983,16 @@ clickhouse:
     # Use a Secret you manage instead. The chart then creates no Secret.
     existingSecret: ""
     existingSecretKey: ""     # default: admin-password
-    # Give the limited ClickHouse users (clickhouse.reader and vmalert) their own
-    # passwords, so a pod that holds one of them can't log in as the admin user.
-    # Turn it off only to run a runner image from before this setting, which
+    # Give the limited ClickHouse users (clickhouse.reader, clickhouse.promql and
+    # vmalert) their own passwords, so a pod that holds one of them can't log in
+    # as the admin user. Turn it off only to run a runner image from before this setting, which
     # logs the reader in with the admin password. With existingSecret, name the
-    # keys that hold the two passwords; a user without a key keeps the admin
+    # keys that hold their passwords; a user without a key keeps the admin
     # password. The passwords must not contain & or <.
     perUserPasswords: true
     existingSecretReaderKey: ""
     existingSecretVmalertKey: ""
+    existingSecretPromqlKey: ""
   # Pod and container security contexts. OpenShift turns both off so its SCC
   # assigns the UID (see openshift-values.yaml). Elsewhere ClickHouse runs as
   # UID 1001, the owner of the files on volumes the Bitnami image created.
@@ -1025,9 +1026,8 @@ clickhouse:
   # can't use table functions that reach the network (url, s3, remote, ...).
   # Its limits stop a runaway query: the defaults apply when a query sets
   # nothing, and a query can lower but not raise them past the ceilings, or
-  # set them to 0. It shares the admin password (the
-  # runner holds that one anyway); schema changes and the collector's inserts
-  # keep the admin user. Defined in templates/clickhouse-reader-users.yaml and
+  # set them to 0. Schema changes and the collector's inserts keep the admin
+  # user. Defined in templates/clickhouse-reader-users.yaml and
   # mounted into ClickHouse's users.d by the StatefulSet. Set enabled: false to
   # drop it; query_data then uses the admin user. Changed limits need no
   # restart: ClickHouse reloads the file a few seconds after the kubelet updates
@@ -1065,6 +1065,31 @@ clickhouse:
     # keys) can still fail at maxMemoryUsage, and lowering this doesn't help,
     # since more, smaller parts take as much memory to merge.
     maxBytesBeforeSpill: 500000000
+  # The read-only user the runner sends PromQL and label lookups as while they
+  # go to ClickHouse (only with timeseries below, and no Prometheus). Its caps
+  # keep a burst of them (a dashboard, a service map) from taking the memory and
+  # CPU the collector's inserts need; a query can lower a cap but not raise it.
+  # Defined in templates/clickhouse-promql-users.yaml. Set enabled: false to
+  # drop it; PromQL then runs as the admin user, uncapped but for the memory of
+  # each query. ClickHouse picks up changed caps without a restart; the runner
+  # reads maxMemoryUsage and maxConcurrentQueries at start.
+  promql:
+    enabled: true
+    # Sized for the default 2000Mi ClickHouse limit, next to the reader's caps:
+    # raise them with the pod's limit.
+    #
+    # Bytes per query. A higher CLICKHOUSE_PROMQL_MAX_MEMORY in
+    # runner.additional_env_vars raises this and the cap below.
+    maxMemoryUsage: 1000000000
+    # Bytes for all of this user's queries running at once. Never below
+    # maxMemoryUsage.
+    maxMemoryUsageForUser: 1200000000
+    # Queries this user runs at once. The runner queues the rest, each for as
+    # long as its caller waits, so a burst gets slower rather than refused.
+    maxConcurrentQueries: 4
+    # Seconds. The runner stops a query at its own limit first (150s, or
+    # CLICKHOUSE_PROMQL_TIMEOUT): keep this at or above it.
+    maxExecutionTime: 600
   # Node-agent metrics in a ClickHouse TimeSeries table (default.node_agent_ts),
   # for PromQL from ClickHouse when there is no Prometheus. Off by default:
   # ClickHouse's TimeSeries tables and Prometheus API are still experimental,

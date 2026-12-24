@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	chclient "github.com/nudgebee/nudgebee-agent/pkg/clickhouse"
 	"github.com/nudgebee/nudgebee-agent/pkg/config"
 	"github.com/nudgebee/nudgebee-agent/pkg/observability/prometheus"
 )
@@ -82,7 +83,7 @@ func newFallbackClient(t *testing.T, ch *fakeClickHouse) (*prometheus.Client, st
 	t.Cleanup(srv.Close)
 	chURL := srv.URL + clickhousePromQLPath
 	c := prometheus.New("", &http.Client{Timeout: 5 * time.Second})
-	clickhousePromQLRequests(c, chURL, "default", "pw", 0)
+	clickhousePromQLRequests(c, chURL, chclient.New(chclient.Config{Host: srv.URL, User: "default", Password: "pw"}), 0)
 	return c, chURL
 }
 
@@ -342,6 +343,98 @@ func TestClickHousePromQLQueryLimits(t *testing.T) {
 	defer prom.mu.Unlock()
 	if p := prom.params[0]; p.Get("timeout") != "30s" || p.Has("max_execution_time") || p.Has("max_memory_usage") || prom.auth[0] != ":" {
 		t.Errorf("prometheus got %v auth=%q; want the request unchanged", p, prom.auth[0])
+	}
+}
+
+// PromQL queries and label lookups share the PromQL user's query slots, as
+// ClickHouse counts them together, and a request to a Prometheus takes none.
+func TestClickHousePromQLSharesQuerySlots(t *testing.T) {
+	const limit = 2
+	var mu sync.Mutex
+	inFlight, peak := 0, 0
+	arrived, hold := make(chan string, 16), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		peak = max(peak, inFlight)
+		mu.Unlock()
+		arrived <- r.URL.Path
+		<-hold
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, clickhousePromQLPath) {
+			_, _ = w.Write([]byte(oneSeries))
+			return
+		}
+		_, _ = w.Write([]byte(`{"meta":[{"name":"v","type":"String"}],"data":[["up"]]}`))
+	}))
+	t.Cleanup(srv.Close)
+	chURL := srv.URL + clickhousePromQLPath
+	ch := chclient.New(chclient.Config{Host: srv.URL, User: "promql", Password: "pw", MaxConcurrent: limit})
+	c := prometheus.New(chURL, &http.Client{Timeout: 10 * time.Second})
+	clickhousePromQLRequests(c, chURL, ch, 0)
+	labels := &clickhouseLabels{ch: ch, active: func() bool { return true }}
+
+	errs := make(chan error, 6)
+	for range 3 {
+		go func() { _, err := c.Query(t.Context(), "up", "", ""); errs <- err }()
+		go func() { _, err := labels.values(t.Context(), "__name__", url.Values{}); errs <- err }()
+	}
+	for range limit {
+		<-arrived
+	}
+	// The slots are taken. A Prometheus the client is pointed at is not held up.
+	prom := &fakeClickHouse{body: func() (int, string) { return 200, oneSeries }}
+	promSrv := httptest.NewServer(prom)
+	t.Cleanup(promSrv.Close)
+	if _, err := prometheus.New(promSrv.URL, c.HTTP).Query(t.Context(), "up", "", ""); err != nil {
+		t.Errorf("query to a Prometheus with every ClickHouse slot taken: %v", err)
+	}
+	// A caller that gives up while it waits gets its reason.
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := c.Query(ctx, "up", "", ""); err == nil || !strings.Contains(err.Error(), "no free query slot (all 2 in use)") {
+		t.Errorf("query that timed out waiting: %v; want a no-free-slot error", err)
+	}
+	close(hold)
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Errorf("queued query failed: %v", err)
+		}
+	}
+	if peak != limit {
+		t.Errorf("%d queries at once in ClickHouse; want %d", peak, limit)
+	}
+}
+
+// A query that waited for its slot may run only until its caller's deadline,
+// which is closer than when max_execution_time was first set.
+func TestClickHousePromQLWaitShortensQuery(t *testing.T) {
+	ch := &fakeClickHouse{body: func() (int, string) { return 200, oneSeries }}
+	srv := httptest.NewServer(ch)
+	t.Cleanup(srv.Close)
+	chURL := srv.URL + clickhousePromQLPath
+	user := chclient.New(chclient.Config{Host: srv.URL, User: "promql", Password: "pw", MaxConcurrent: 1})
+	c := prometheus.New(chURL, &http.Client{Timeout: 3 * time.Second})
+	clickhousePromQLRequests(c, chURL, user, 0)
+
+	release, err := user.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(1100*time.Millisecond, release)
+	if _, err := c.Query(t.Context(), "up", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	// The caller's own shorter timeout stays.
+	if _, err := c.Query(t.Context(), "up", "", "1s"); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"2", "1"} {
+		if got := ch.params[i].Get("max_execution_time"); got != want {
+			t.Errorf("request %d: max_execution_time = %q; want %s", i, got, want)
+		}
 	}
 }
 

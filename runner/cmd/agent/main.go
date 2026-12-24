@@ -337,7 +337,9 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	chPromQL := clickhousePromQLURL(cfg)
 	// While PromQL goes to ClickHouse, label lookups are answered from the
 	// TimeSeries table with SQL (clickhouse_labels.go), and the
-	// /prometheus-v2 proxy goes to ClickHouse as the ClickHouse user.
+	// /prometheus-v2 proxy goes to ClickHouse. All three run as the PromQL user,
+	// read-only and capped when the chart provides one, and share its query
+	// slots.
 	var chLabels *clickhouseLabels
 	var chProxy *clickhouseProxy
 	if chPromQL != "" {
@@ -346,16 +348,22 @@ func run(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 		// each query's max_execution_time. It is set only here, where no
 		// Prometheus is configured; one discovered later shares the client.
 		promClient.HTTP.Timeout = cfg.ClickHousePromQLTimeout
-		chAuth := clickhousePromQLRequests(promClient, chPromQL, cfg.ClickHouseUser, cfg.ClickHousePassword, cfg.ClickHousePromQLMaxMemory)
+		chQuery := chclient.New(chclient.Config{
+			Host:       cfg.ClickHouseHost,
+			Port:       cfg.ClickHousePort,
+			User:       cfg.ClickHousePromQLUser,
+			Password:   cfg.ClickHousePromQLPassword,
+			Database:   cfg.ClickHouseDB,
+			SSLEnabled: cfg.ClickHouseSSL,
+			// No MaxQueueWait: a service map's queries can each take over a
+			// minute, so one waits for as long as its caller does.
+			MaxConcurrent: cfg.ClickHousePromQLMaxConcurrentQueries,
+		})
+		chAuth := clickhousePromQLRequests(promClient, chPromQL, chQuery, cfg.ClickHousePromQLMaxMemory)
+		logger.Info("ClickHouse PromQL and label queries", "user", cfg.ClickHousePromQLUser,
+			"max_concurrent_queries", cfg.ClickHousePromQLMaxConcurrentQueries)
 		chLabels = &clickhouseLabels{
-			ch: chclient.New(chclient.Config{
-				Host:       cfg.ClickHouseHost,
-				Port:       cfg.ClickHousePort,
-				User:       cfg.ClickHouseUser,
-				Password:   cfg.ClickHousePassword,
-				Database:   cfg.ClickHouseDB,
-				SSLEnabled: cfg.ClickHouseSSL,
-			}),
+			ch:        chQuery,
 			cluster:   cfg.TimeSeriesCluster,
 			active:    func() bool { return promBackend(promClient, chPromQL) == promBackendClickHouse },
 			maxMemory: cfg.ClickHousePromQLMaxMemory,
