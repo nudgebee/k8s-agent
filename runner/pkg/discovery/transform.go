@@ -19,14 +19,15 @@ import (
 //
 // The transform mutates the object that lives in the shared store and is handed
 // to every reader (converters + podLookup/replicaSetLookup), so it only ever
-// DELETES fields nobody reads; it never reassigns a field a reader needs.
+// DELETES what nobody reads. That includes inline env values: the converters
+// only ever send redactedValue for one, so the cache holds that instead.
 func discoveryTransform(obj any) (any, error) {
 	switch o := obj.(type) {
 	case *corev1.Pod:
 		trimMeta(&o.ObjectMeta)
 		// Pod converter reads: the WHOLE of Status (it ships as status_dict, which
 		// the collector stores as meta.status_info), plus Spec.NodeName,
-		// Spec.Containers[].{Name,Image}, OwnerReferences, Labels.
+		// Spec.Containers[] (see containerDicts), OwnerReferences, Labels.
 		//
 		// Status.InitContainerStatuses and Status.EphemeralContainerStatuses used to
 		// be stripped here, back when the converter only read a handful of Status
@@ -55,12 +56,18 @@ func discoveryTransform(obj any) (any, error) {
 	case *appsv1.ReplicaSet:
 		trimMeta(&o.ObjectMeta)
 		trimTemplate(&o.Spec.Template)
+		// Old revisions are never emitted, and there are up to ten per Deployment.
+		if o.Spec.Replicas == nil || *o.Spec.Replicas == 0 {
+			dropEnvAndProbes(&o.Spec.Template)
+		}
 	case *batchv1.Job:
 		trimMeta(&o.ObjectMeta)
 		trimTemplate(&o.Spec.Template)
+		dropEnvAndProbes(&o.Spec.Template)
 	case *batchv1.CronJob:
 		trimMeta(&o.ObjectMeta)
 		trimTemplate(&o.Spec.JobTemplate.Spec.Template)
+		dropEnvAndProbes(&o.Spec.JobTemplate.Spec.Template)
 	case *corev1.Node:
 		trimMeta(&o.ObjectMeta)
 		// convertNode reads Addresses/Capacity/Allocatable/Conditions/NodeInfo
@@ -118,7 +125,7 @@ func trimMeta(m *metav1.ObjectMeta) {
 
 // trimTemplate strips container-level bloat from a PodTemplateSpec while
 // preserving everything the workload/job converters read off the template:
-// Containers[].{Name,Image,Resources} (jobDataDict reads Resources),
+// Containers[] as containerDicts and jobDataDict read them,
 // Volumes, Tolerations, Affinity, NodeSelector, ServiceAccountName.
 func trimTemplate(t *corev1.PodTemplateSpec) {
 	t.ManagedFields = nil
@@ -129,15 +136,32 @@ func trimTemplate(t *corev1.PodTemplateSpec) {
 	}
 }
 
-// trimContainer nils the heavy per-container fields no converter reads. Keeps
-// Name, Image, Resources (used by jobDataDict), and Ports.
+// trimContainer nils the heavy per-container fields no converter reads and
+// drops inline env values, which can be whole config files. Keeps Name, Image,
+// Resources, Ports, and the env names, env references and liveness and readiness
+// probes that containerDicts sends.
 func trimContainer(c *corev1.Container) {
-	c.Env = nil
-	c.EnvFrom = nil
+	for i := range c.Env {
+		// Written only when it changes something: the transform can run again on
+		// an object other goroutines are already reading.
+		if v := redactEnvValue(c.Env[i].Value); v != c.Env[i].Value {
+			c.Env[i].Value = v
+		}
+	}
 	c.VolumeMounts = nil
 	c.VolumeDevices = nil
-	c.LivenessProbe = nil
-	c.ReadinessProbe = nil
 	c.StartupProbe = nil
 	c.Lifecycle = nil
+}
+
+// dropEnvAndProbes is for templates whose converter sends neither: Jobs and
+// CronJobs (jobDataDict), and ReplicaSets that are not emitted.
+func dropEnvAndProbes(t *corev1.PodTemplateSpec) {
+	for i := range t.Spec.Containers {
+		c := &t.Spec.Containers[i]
+		c.Env = nil
+		c.EnvFrom = nil
+		c.LivenessProbe = nil
+		c.ReadinessProbe = nil
+	}
 }
