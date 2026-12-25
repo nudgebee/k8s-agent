@@ -81,7 +81,7 @@ type Mutator struct {
 	copyTimeoutOverride    time.Duration
 
 	// moverImageOverride forces the data-mover image (tests); empty falls back
-	// to MOVER_IMAGE / "ubuntu".
+	// to MOVER_IMAGE / defaultMoverImage.
 	moverImageOverride string
 }
 
