@@ -12,6 +12,7 @@
     "ip": null,
     "labels": {},
     "owner": [],
+    "probes_reported": true,
     "qos_class": null,
     "service_account": "",
     "template_labels": {
@@ -35,6 +36,7 @@
       "app.kubernetes.io/name": "postgresql"
     },
     "owner": [],
+    "probes_reported": true,
     "qos_class": null,
     "service_account": "",
     "template_labels": {

@@ -898,13 +898,6 @@ func newPodConverter(rsLookup replicaSetLookupFn) func(any) (any, bool) {
 		if !ok {
 			return nil, false
 		}
-		containers := make([]map[string]any, 0, len(p.Spec.Containers))
-		for _, c := range p.Spec.Containers {
-			containers = append(containers, map[string]any{
-				"name":  c.Name,
-				"image": c.Image,
-			})
-		}
 		// Pods don't have a "ready replica" semantic — use ready-container count
 		// for ready_pods and 1 for total_pods (it's a single pod). The UI uses
 		// these for service-detail rollups.
@@ -953,7 +946,7 @@ func newPodConverter(rsLookup replicaSetLookupFn) func(any) (any, bool) {
 			"status_dict": p.Status,
 			"config": map[string]any{
 				"labels":     nonNilLabels(p.Labels),
-				"containers": containers,
+				"containers": containerDicts(p.Spec.Containers),
 				"owner":      ownerInfosWithRSLookup(p.OwnerReferences, p.Namespace, rsLookup),
 			},
 		}, true

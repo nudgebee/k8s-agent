@@ -105,7 +105,7 @@ func TestDiscoveryTransform_PreservesDeploymentConverterOutput(t *testing.T) {
 					Containers: []corev1.Container{{
 						Name:      "web",
 						Image:     "nginx",
-						Env:       []corev1.EnvVar{{Name: "X", Value: "y"}}, // stripped
+						Env:       []corev1.EnvVar{{Name: "X", Value: "y"}}, // value stripped
 						Resources: corev1.ResourceRequirements{},
 					}},
 				},
@@ -151,8 +151,15 @@ func TestDiscoveryTransform_StripsHeavyFields(t *testing.T) {
 	if pod.Annotations["app.kubernetes.io/managed-by"] != "Helm" {
 		t.Error("annotation wrongly removed (would break isHelmRelease)")
 	}
-	if pod.Spec.Containers[0].Env != nil || pod.Spec.Containers[0].LivenessProbe != nil {
-		t.Error("container Env/LivenessProbe not stripped")
+	// The pod converter sends env names and probes, so both survive; the inline
+	// value, which it never sends, does not.
+	if c := pod.Spec.Containers[0]; len(c.Env) != 1 || c.Env[0].Name != "BIG" || c.LivenessProbe == nil {
+		t.Error("container Env/LivenessProbe must survive the transform — the converter ships them")
+	} else if c.Env[0].Value != redactedValue {
+		t.Errorf("inline env value %q kept in the cache", c.Env[0].Value)
+	}
+	if pod.Spec.Containers[0].VolumeMounts != nil {
+		t.Error("container VolumeMounts not stripped")
 	}
 	if pod.Spec.Volumes != nil {
 		t.Error("pod Volumes not stripped")
@@ -274,7 +281,7 @@ func TestTransformForMatchers_KeepsObjectsWholeAndDiscoveryOutputIsUnchanged(t *
 	t.Run("off is discoveryTransform", func(t *testing.T) {
 		d := &appsv1.Deployment{ObjectMeta: meta, Spec: appsv1.DeploymentSpec{Selector: sel, Template: fatTemplate()}}
 		out, _ := TransformFunc(false)(d)
-		if out.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].Env != nil {
+		if out.(*appsv1.Deployment).Spec.Template.Spec.Containers[0].VolumeMounts != nil {
 			t.Error("with the watch off, workload templates should still be trimmed")
 		}
 	})

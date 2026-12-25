@@ -138,6 +138,8 @@ Two delivery modes:
 
 Resources covered: Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Node, Namespace, HelmRelease (via `owner=helm` Secret label selector + base64+gzip+json blob decode).
 
+For each container of a pod or workload, discovery sends the name, image, resources, environment variables and liveness and readiness probes. Values written inline in the spec can be secrets, so they stay in the cluster: a variable is sent as its name plus either the Secret, ConfigMap or field it reads or `[redacted]`, and a probe without its command or HTTP headers ([container_spec.go](../pkg/discovery/container_spec.go)).
+
 ArgoCD Rollouts and OpenShift `DeploymentConfig` are behind feature flags and not yet wired into `RegisterAll()`.
 
 ## Action dispatch

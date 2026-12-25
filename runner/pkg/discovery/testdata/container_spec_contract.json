@@ -1,0 +1,148 @@
+{
+  "no_template": {
+    "affinity": {},
+    "annotations": {},
+    "conditions": [],
+    "containers": [],
+    "ip": null,
+    "labels": {},
+    "owner": [],
+    "probes_reported": false,
+    "qos_class": null,
+    "service_account": "",
+    "template_labels": {},
+    "toleration": [],
+    "volumes": []
+  },
+  "with_probes": {
+    "affinity": {},
+    "annotations": {},
+    "conditions": [],
+    "containers": [
+      {
+        "env": [
+          {
+            "name": "DB_PASSWORD",
+            "value": "[redacted]"
+          },
+          {
+            "name": "EMPTY",
+            "value": ""
+          },
+          {
+            "name": "API_KEY",
+            "value_from": {
+              "secret_key_ref": {
+                "key": "token",
+                "name": "api-keys"
+              }
+            }
+          },
+          {
+            "name": "LOG_LEVEL",
+            "value_from": {
+              "config_map_key_ref": {
+                "key": "log-level",
+                "name": "api-config"
+              }
+            }
+          },
+          {
+            "name": "POD_IP",
+            "value_from": {
+              "field_ref": {
+                "field_path": "status.podIP"
+              }
+            }
+          },
+          {
+            "name": "MEM_LIMIT",
+            "value_from": {
+              "resource_field_ref": {
+                "resource": "limits.memory"
+              }
+            }
+          }
+        ],
+        "env_from": [
+          {
+            "config_map_ref": {
+              "name": "app-config"
+            },
+            "prefix": "APP_"
+          },
+          {
+            "secret_ref": {
+              "name": "app-secrets"
+            }
+          }
+        ],
+        "image": "api:1.2",
+        "liveness_probe": {
+          "exec": {},
+          "failure_threshold": 3,
+          "initial_delay_seconds": 0,
+          "period_seconds": 10,
+          "success_threshold": 1,
+          "termination_grace_period_seconds": 20,
+          "timeout_seconds": 1
+        },
+        "name": "api",
+        "readiness_probe": {
+          "failure_threshold": 3,
+          "http_get": {
+            "path": "/ready?[redacted]",
+            "port": "http",
+            "scheme": "HTTP"
+          },
+          "initial_delay_seconds": 5,
+          "period_seconds": 5,
+          "success_threshold": 1,
+          "timeout_seconds": 2
+        },
+        "resources": {
+          "limits": {
+            "memory": "64Mi"
+          },
+          "requests": {
+            "cpu": "50m",
+            "memory": "32Mi"
+          }
+        }
+      },
+      {
+        "image": "proxy:1",
+        "name": "sidecar"
+      }
+    ],
+    "ip": null,
+    "labels": {},
+    "owner": [],
+    "probes_reported": true,
+    "qos_class": null,
+    "service_account": "",
+    "template_labels": {},
+    "toleration": [],
+    "volumes": []
+  },
+  "without_probes": {
+    "affinity": {},
+    "annotations": {},
+    "conditions": [],
+    "containers": [
+      {
+        "image": "nginx:1.27",
+        "name": "web"
+      }
+    ],
+    "ip": null,
+    "labels": {},
+    "owner": [],
+    "probes_reported": true,
+    "qos_class": null,
+    "service_account": "",
+    "template_labels": {},
+    "toleration": [],
+    "volumes": []
+  }
+}

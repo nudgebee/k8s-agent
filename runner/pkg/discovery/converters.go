@@ -436,6 +436,11 @@ func serviceDict(
 			// workloads on these. Empty for a workloadRef Rollout.
 			"template_labels": nonNilLabels(tpl.Labels),
 			"containers":      containersFromTemplate(tpl),
+			// Says that a container above without a probe has none. Agents
+			// before this key sent no probes at all, so without it the backend
+			// must not read a missing probe as "not configured". False when
+			// there is no template to read (a workloadRef Rollout).
+			"probes_reported": len(tpl.Spec.Containers) > 0,
 			"owner":           ownerInfos(owners),
 			// Mirror the legacy ServiceConfig. The UI
 			// (KubernetesWorkloads.jsx:2488) reads `volumes.length` without
@@ -721,21 +726,7 @@ func nodeInfoMap(n *corev1.Node) map[string]any {
 // list of fields the wire format carries.
 
 func containersFromTemplate(tpl corev1.PodTemplateSpec) []map[string]any {
-	out := make([]map[string]any, 0, len(tpl.Spec.Containers))
-	for _, c := range tpl.Spec.Containers {
-		entry := map[string]any{
-			"name":  c.Name,
-			"image": c.Image,
-		}
-		// Resource requests/limits feed the right-sizing engine's "allocated"
-		// baseline. Emit raw k8s quantity strings (e.g. "500m", "2Gi"), only
-		// the keys that are set, to match the format the collector consumes.
-		if res := resourceRequirementsDict(c.Resources); res != nil {
-			entry["resources"] = res
-		}
-		out = append(out, entry)
-	}
-	return out
+	return containerDicts(tpl.Spec.Containers)
 }
 
 // resourceRequirementsDict serializes a container's requests/limits as raw k8s
