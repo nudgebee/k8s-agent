@@ -16,6 +16,7 @@ ClusterRole lets it list nodes and read each kubelet's /metrics for PVC usage.
 {{- $ts := and (include "nudgebee-agent.clickhouse.installed" .) (dig "timeseries" "enabled" false .Values.clickhouse) }}
 {{- $collector := index .Values "opentelemetry-collector" }}
 {{- $apps := and $ts (dig "timeseries" "applicationMetrics" true .Values.clickhouse) }}
+{{- $http := and $ts (dig "timeseries" "workloadHttpMetrics" false .Values.clickhouse) }}
 {{- $chUser := default "default" (dig "config" "exporters" "clickhouse" "username" "" $collector) }}
 apiVersion: v1
 kind: ConfigMap
@@ -221,6 +222,45 @@ data:
               - delete_key(attributes, "cluster")
               - delete_key(resource.attributes, "cluster")
       {{- end }}
+      {{- if $http }}
+      # Only requests to workloads in the cluster: external hosts add many
+      # series, and no workload query reads them.
+      filter/workload_http_ts:
+        error_mode: ignore
+        metrics:
+          metric:
+            - name != "container_http_requests_duration_seconds_total" and name != "container_http_requests_total"
+          datapoint:
+            - attributes["destination_workload_namespace"] == nil or attributes["destination_workload_namespace"] == "" or attributes["destination_workload_namespace"] == "external"
+      # Increases are summed, not the counters: when a calling pod goes away, a
+      # sum of counters falls, and rate() reads that as a restart from zero and
+      # counts every earlier request again. max_staleness forgets pods that are
+      # gone. initial_value must not be "keep": after a collector restart it
+      # counts each counter's whole past as new requests.
+      cumulative_to_delta/workload_http_ts:
+        initial_value: auto
+        max_staleness: 10m
+      # Sums over the callers. Each node agent is summed on its own, as the
+      # instance label is not part of these attributes.
+      metrics_transform/workload_http_ts:
+        transforms:
+          - include: container_http_requests_duration_seconds_total
+            action: update
+            new_name: nb_workload_http_requests_duration_seconds
+            operations:
+              - action: aggregate_labels
+                label_set: [destination_workload_name, destination_workload_namespace, actual_destination_workload_namespace]
+                aggregation_type: sum
+          - include: container_http_requests_total
+            action: update
+            new_name: nb_workload_http_requests_total
+            operations:
+              - action: aggregate_labels
+                label_set: [destination_workload_name, destination_workload_namespace, actual_destination_workload_namespace, status]
+                aggregation_type: sum
+      delta_to_cumulative/workload_http_ts:
+        max_stale: 10m
+      {{- end }}
     exporters:
       # Writes as the clickhouse exporter's user: the read-only user can't insert.
       prometheus_remote_write/clickhouse_ts:
@@ -250,6 +290,23 @@ data:
           cluster: {{ . | quote }}
         {{- end }}
       {{- end }}
+      {{- if $http }}
+      # The same table. Each collector pod counts from zero, and during a rollout
+      # the old and new pods both write: without a label of their own they would
+      # share series, and every switch between them would read as a restart.
+      prometheus_remote_write/clickhouse_workload_http_ts:
+        endpoint: http://{{ include "nudgebee-agent.clickhouse.servicename" . }}:8123/prometheus/api/v1/write
+        headers:
+          X-ClickHouse-User: {{ $chUser | quote }}
+          X-ClickHouse-Key: ${env:CLICKHOUSE_PASSWORD}
+        remote_write_queue:
+          queue_size: 500 # a ClickHouse outage must not use up the collector's memory
+        external_labels:
+          collector: ${env:HOSTNAME} # the pod's name
+          {{- with include "nudgebee-agent.timeseriesCluster" . }}
+          cluster: {{ . | quote }}
+          {{- end }}
+      {{- end }}
     service:
       pipelines:
         # Counters stay cumulative, as remote write carries them.
@@ -263,6 +320,13 @@ data:
           receivers: [otlp]
           processors: [memory_limiter, k8s_attributes/apps_ts, transform/apps_ts, batch]
           exporters: [prometheus_remote_write/clickhouse_apps_ts]
+        {{- end }}
+        {{- if $http }}
+        # HTTP requests summed per called workload.
+        metrics/workload_http_ts:
+          receivers: [prometheus/node_agent_ts]
+          processors: [memory_limiter, filter/workload_http_ts, cumulative_to_delta/workload_http_ts, metrics_transform/workload_http_ts, delta_to_cumulative/workload_http_ts, batch]
+          exporters: [prometheus_remote_write/clickhouse_workload_http_ts]
         {{- end }}
   {{- end }}
 {{- if $ts }}
