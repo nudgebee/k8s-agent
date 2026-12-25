@@ -17,7 +17,8 @@ var (
 // difference.
 //
 //	2: JobSpec resources and node_selector
-const ProtocolVersion = "2"
+//	3: JobSpec egress_to
+const ProtocolVersion = "3"
 
 // CurrentVersion returns the user-facing agent version. Prefers the
 // `RUNNER_VERSION` env var (set by the Helm chart to `.Chart.AppVersion`,

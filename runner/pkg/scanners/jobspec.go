@@ -76,6 +76,13 @@ type JobSpec struct {
 	// scan that must match a workload's variant selects kubernetes.io/arch.
 	NodeSelector map[string]string `json:"node_selector,omitempty"`
 
+	// EgressTo confines the Job's network: when set, the pod may connect only to
+	// these pods and to DNS, through a NetworkPolicy owned by the Job. If the
+	// policy cannot be created the Job is deleted and never runs. The policy is
+	// only as strong as the cluster's network plugin: one that does not enforce
+	// NetworkPolicy ignores it. Agents before protocol version 3 ignore the field.
+	EgressTo []EgressTarget `json:"egress_to,omitempty"`
+
 	// TimeoutHintSeconds is the api-server orchestrator's expected upper bound
 	// for this Job. Agent ignores it — the api-server polls and decides when to
 	// give up. Carried through purely so audit logs can record server intent.
