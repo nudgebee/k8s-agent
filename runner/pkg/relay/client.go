@@ -21,6 +21,11 @@
 // PongWait read deadline that any traffic from the relay — a pong, a ping, or
 // a real message — pushes forward. A dead connection now surfaces as a read
 // timeout within PongWait and reconnects like any other session error.
+//
+// Shutdown: once ctx is cancelled no request is started. The ones already
+// running are cancelled with ctx and get up to shutdownReplyWait to send their
+// reply; a request that arrives in that time is answered 503. Then the session
+// ends.
 package relay
 
 import (
@@ -222,8 +227,14 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	// Keepalive. Every handler below runs on this goroutine (gorilla calls
 	// them from ReadMessage), so SetReadDeadline here is safe.
+	var readEnded atomic.Bool // set on shutdown, below
 	resetDeadline := func() {
 		_ = conn.SetReadDeadline(time.Now().Add(c.cfg.PongWait))
+		// Checked after the deadline is set: checked before, a shutdown in
+		// between would have its deadline pushed back.
+		if readEnded.Load() {
+			_ = conn.SetReadDeadline(time.Now())
+		}
 	}
 	resetDeadline()
 	conn.SetPongHandler(func(string) error {
@@ -285,20 +296,55 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	send := SendFunc(func(r *Response) error { return c.send(r) })
 
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
+	var running sync.WaitGroup
+	var startMu sync.Mutex // orders running.Add before the shutdown's Wait
+	start := func() bool {
+		startMu.Lock()
+		defer startMu.Unlock()
+		if ctx.Err() != nil {
+			return false
 		}
+		running.Add(1)
+		return true
+	}
+	// A blocked ReadMessage does not see ctx, so on shutdown end it through its
+	// deadline, once the running requests have replied. Reading goes on until
+	// then: closing a socket with unread data can cut off a reply still in it.
+	stopEndRead := context.AfterFunc(ctx, func() {
+		startMu.Lock()
+		replied := finished(&running)
+		startMu.Unlock()
+		select {
+		case <-replied:
+		case <-time.After(shutdownReplyWait):
+		}
+		readEnded.Store(true)
+		_ = conn.SetReadDeadline(time.Now())
+	})
+	defer stopEndRead()
+
+	for {
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("read: %w", err)
 		}
 		resetDeadline()
+		if !start() {
+			c.refuse(msg)
+			continue
+		}
 		if c.sem == nil {
-			go c.handler(sessionCtx, msg, send)
+			go func() {
+				defer running.Done()
+				c.handler(sessionCtx, msg, send)
+			}()
 			continue
 		}
 		if !c.sem.TryAcquire(1) {
+			running.Done()
 			// Pool saturated — shed rather than pile up unbounded goroutines.
 			// Answer 503 so the caller fails fast instead of waiting out its timeout.
 			c.shed.Add(1)
@@ -310,9 +356,59 @@ func (c *Client) runOnce(ctx context.Context) error {
 			continue
 		}
 		go func() {
+			defer running.Done()
 			defer c.sem.Release(1)
 			c.handler(sessionCtx, msg, send)
 		}()
+	}
+}
+
+// shutdownReplyWait bounds how long a stopping agent keeps the session open for
+// the replies of requests that were running when it was told to stop.
+const shutdownReplyWait = 5 * time.Second
+
+// finished returns a channel that is closed once wg is done.
+func finished(wg *sync.WaitGroup) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	return done
+}
+
+// refuse answers a request that arrived while the agent is shutting down, so
+// the caller knows that it did not run.
+func (c *Client) refuse(msg []byte) {
+	id := requestID(msg)
+	if id == "" {
+		return
+	}
+	if err := c.send(unavailable(id, "agent is shutting down")); err != nil {
+		c.cfg.Logger.Warn("relay refusal failed", "err", err)
+	}
+}
+
+// requestID returns the request_id of an inbound message, or "" when it has
+// none; those are fire-and-forget.
+func requestID(msg []byte) string {
+	var probe struct {
+		RequestID string `json:"request_id"`
+	}
+	if json.Unmarshal(msg, &probe) != nil {
+		return ""
+	}
+	return probe.RequestID
+}
+
+// unavailable is the 503 reply to a request that was not run.
+func unavailable(id, reason string) *Response {
+	return &Response{
+		Action:     "response",
+		RequestID:  id,
+		StatusCode: 503,
+		Data:       map[string]any{"error": reason},
+		OutputType: "actions",
 	}
 }
 
@@ -324,14 +420,12 @@ const shedReplyQueue = 256
 // block until its own timeout. Messages without a request_id are
 // fire-and-forget. Never blocks the read loop.
 func (c *Client) enqueueShedReply(q chan<- string, msg []byte) {
-	var probe struct {
-		RequestID string `json:"request_id"`
-	}
-	if json.Unmarshal(msg, &probe) != nil || probe.RequestID == "" {
+	id := requestID(msg)
+	if id == "" {
 		return
 	}
 	select {
-	case q <- probe.RequestID:
+	case q <- id:
 	default:
 	}
 }
@@ -342,13 +436,7 @@ func (c *Client) shedReplyLoop(ctx context.Context, q <-chan string) {
 		case <-ctx.Done():
 			return
 		case id := <-q:
-			if err := c.send(&Response{
-				Action:     "response",
-				RequestID:  id,
-				StatusCode: 503,
-				Data:       map[string]any{"error": "agent overloaded"},
-				OutputType: "actions",
-			}); err != nil {
+			if err := c.send(unavailable(id, "agent overloaded")); err != nil {
 				c.cfg.Logger.Warn("relay shed reply failed", "err", err)
 			}
 		}
