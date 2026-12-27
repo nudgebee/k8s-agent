@@ -3,8 +3,10 @@ package relay
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -345,5 +347,110 @@ func TestClient_ShedRepliesWith503(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no reply for shed message")
+	}
+}
+
+// An agent told to stop must end its session at once. Without that, a read
+// blocked on an idle connection waits for the next request and then drops it.
+func TestClient_IdleSessionEndsOnShutdown(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	connected := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		var g Greeting
+		if err := conn.ReadJSON(&g); err != nil {
+			return
+		}
+		close(connected)
+		_, _, _ = conn.ReadMessage() // returns when the client closes
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{URL: "ws" + strings.TrimPrefix(srv.URL, "http")},
+		func(context.Context, []byte, SendFunc) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { _ = c.Run(ctx); close(done) }()
+
+	<-connected
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client still running 3s after shutdown")
+	}
+}
+
+// Shutdown with a request running: the running one still gets its reply out,
+// and one that arrives meanwhile is answered 503 and not run.
+func TestClient_ShutdownRefusesNewRequests(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	started := make(chan struct{})
+	stopped := make(chan struct{})      // ctx is cancelled
+	lateAnswered := make(chan struct{}) // the second request got its reply
+	replies := make(chan Response, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		defer close(replies)
+		var g Greeting
+		if err := conn.ReadJSON(&g); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"request_id":"running"}`))
+		<-stopped
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"request_id":"late"}`))
+		for {
+			var resp Response
+			if err := conn.ReadJSON(&resp); err != nil {
+				return
+			}
+			replies <- resp
+			if resp.RequestID == "late" {
+				close(lateAnswered)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{URL: "ws" + strings.TrimPrefix(srv.URL, "http"), HandlerPoolSize: 4},
+		func(ctx context.Context, msg []byte, send SendFunc) {
+			if id := requestID(msg); id != "running" {
+				t.Errorf("request %q was handed to the handler after shutdown", id)
+				return
+			}
+			close(started)
+			<-ctx.Done()
+			<-lateAnswered
+			_ = send(&Response{RequestID: "running", StatusCode: 500})
+		})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { _ = c.Run(ctx); close(done) }()
+
+	<-started
+	cancel()
+	close(stopped)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client still running 3s after shutdown")
+	}
+	var got []string
+	for r := range replies {
+		got = append(got, fmt.Sprintf("%s %d", r.RequestID, r.StatusCode))
+	}
+	if want := []string{"late 503", "running 500"}; !slices.Equal(got, want) {
+		t.Fatalf("replies = %v; want %v", got, want)
 	}
 }
