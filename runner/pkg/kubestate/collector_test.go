@@ -247,24 +247,26 @@ func TestVersionWaitsForPodsAndNodes(t *testing.T) {
 	expect(t, gather(t), "kube_nudgebee_state_version{}", stateVersion)
 
 	for _, unsynced := range []string{"pods", "nodes"} {
-		f := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
-		c := New(f, nil)
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		f.Start(ctx.Done())
-		f.WaitForCacheSync(ctx.Done())
-		c.synced[unsynced] = func() bool { return false }
-		reg := prometheus.NewRegistry()
-		reg.MustRegister(c)
-		mfs, err := reg.Gather()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, mf := range mfs {
-			if mf.GetName() == "kube_nudgebee_state_version" {
-				t.Errorf("version published while %s has not synced", unsynced)
+		t.Run(unsynced+" not synced", func(t *testing.T) {
+			f := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+			c := New(f, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f.Start(ctx.Done())
+			f.WaitForCacheSync(ctx.Done())
+			c.synced[unsynced] = func() bool { return false }
+			reg := prometheus.NewRegistry()
+			reg.MustRegister(c)
+			mfs, err := reg.Gather()
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
+			for _, mf := range mfs {
+				if mf.GetName() == "kube_nudgebee_state_version" {
+					t.Errorf("version published while %s has not synced", unsynced)
+				}
+			}
+		})
 	}
 
 	// Pods finish syncing in the middle of a scrape: it has no pod series, so
