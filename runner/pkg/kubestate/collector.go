@@ -54,6 +54,14 @@ type Collector struct {
 	warned  sync.Map // resource -> struct{}
 }
 
+// stateVersion is the value of kube_nudgebee_state_version. Raise it when a
+// default alert rule starts to read a series added here: a rule that leaves
+// pods out by a series an older runner doesn't publish would alert on all of
+// them, so the rule asks for the version that has it.
+//
+//	2: container and init container waiting reasons, node Ready condition
+const stateVersion = 2
+
 // unsyncedWarnAfter is how long an informer may take to sync before its
 // families' absence is logged.
 const unsyncedWarnAfter = 5 * time.Minute
@@ -132,6 +140,10 @@ var (
 		"namespace", "pod", "uid", "container")
 	containerLastTerminated = desc("kube_pod_container_status_last_terminated_reason", "Describes the last reason the container was in terminated state.",
 		"namespace", "pod", "uid", "container", "reason")
+	containerWaiting = desc("kube_pod_container_status_waiting_reason", "Describes the reason the container is currently in waiting state.",
+		"namespace", "pod", "uid", "container", "reason")
+	initContainerWaiting = desc("kube_pod_init_container_status_waiting_reason", "Describes the reason the init container is currently in waiting state.",
+		"namespace", "pod", "uid", "container", "reason")
 
 	replicaSetOwner = desc("kube_replicaset_owner", "Information about the ReplicaSet's owner.",
 		"namespace", "replicaset", "owner_kind", "owner_name", "owner_is_controller")
@@ -174,15 +186,21 @@ var (
 		"node", "resource", "unit")
 	nodeCapacity = desc("kube_node_status_capacity", "The capacity for different resources of a node.",
 		"node", "resource", "unit")
+	nodeCondition = desc("kube_node_status_condition", "The condition of a cluster node. Only the Ready condition is reported.",
+		"node", "condition", "status")
+
+	// Not a kube-state-metrics series.
+	version = desc("kube_nudgebee_state_version", "Version of the kube-state series this runner publishes, once it has listed the cluster's pods and nodes.")
 )
 
 var allDescs = []*prometheus.Desc{
-	podInfo, podOwner, podPhase, podReady, podDeletionTimestamp, podStatusReason, podDisruptionReason, containerRequests, containerLimits, containerRestarts, containerLastTerminated,
+	podInfo, podOwner, podPhase, podReady, podDeletionTimestamp, podStatusReason, podDisruptionReason, containerRequests, containerLimits, containerRestarts, containerLastTerminated, containerWaiting, initContainerWaiting,
 	replicaSetOwner, replicaSetSpecReplicas, replicaSetReadyReplicas, jobOwner,
 	deploymentSpecReplicas, deploymentReplicas, deploymentReadyReplicas, deploymentAvailableReplicas,
 	statefulSetReplicas, statefulSetReadyReplicas, daemonSetDesired, daemonSetReady,
 	hpaMinReplicas, hpaMaxReplicas, hpaCurrentReplicas, hpaDesiredReplicas,
-	nodeInfo, nodeAllocatable, nodeCapacity,
+	nodeInfo, nodeAllocatable, nodeCapacity, nodeCondition,
+	version,
 }
 
 // Describe implements prometheus.Collector.
@@ -195,7 +213,10 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 // Collect implements prometheus.Collector.
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	all := labels.Everything()
-	if c.ready("pods") {
+	// Asked once: an informer that syncs during this scrape must not add the
+	// version to one that has no pod or node series.
+	podsReady, nodesReady := c.ready("pods"), c.ready("nodes")
+	if podsReady {
 		if pods, err := c.pods.List(all); err == nil {
 			for _, p := range pods {
 				collectPod(ch, p)
@@ -246,12 +267,15 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			}
 		}
 	}
-	if c.ready("nodes") {
+	if nodesReady {
 		if nodes, err := c.nodes.List(all); err == nil {
 			for _, n := range nodes {
 				collectNode(ch, n)
 			}
 		}
+	}
+	if podsReady && nodesReady {
+		gauge(ch, version, stateVersion)
 	}
 }
 
@@ -340,6 +364,14 @@ func collectPod(ch chan<- prometheus.Metric, p *corev1.Pod) {
 		ch <- prometheus.MustNewConstMetric(containerRestarts, prometheus.CounterValue, float64(cs.RestartCount), ns, name, uid, cs.Name)
 		if t := cs.LastTerminationState.Terminated; t != nil {
 			gauge(ch, containerLastTerminated, 1, ns, name, uid, cs.Name, t.Reason)
+		}
+		if w := cs.State.Waiting; w != nil {
+			gauge(ch, containerWaiting, 1, ns, name, uid, cs.Name, w.Reason)
+		}
+	}
+	for _, cs := range p.Status.InitContainerStatuses {
+		if w := cs.State.Waiting; w != nil {
+			gauge(ch, initContainerWaiting, 1, ns, name, uid, cs.Name, w.Reason)
 		}
 	}
 }
@@ -431,6 +463,14 @@ func collectNode(ch chan<- prometheus.Metric, n *corev1.Node) {
 	for res, q := range n.Status.Capacity {
 		resName, unit := resourceLabels(res)
 		gauge(ch, nodeCapacity, quantityValue(res, q), n.Name, resName, unit)
+	}
+	for _, cond := range n.Status.Conditions {
+		if cond.Type != corev1.NodeReady {
+			continue
+		}
+		gauge(ch, nodeCondition, boolValue(cond.Status == corev1.ConditionTrue), n.Name, string(cond.Type), "true")
+		gauge(ch, nodeCondition, boolValue(cond.Status == corev1.ConditionFalse), n.Name, string(cond.Type), "false")
+		gauge(ch, nodeCondition, boolValue(cond.Status == corev1.ConditionUnknown), n.Name, string(cond.Type), "unknown")
 	}
 }
 

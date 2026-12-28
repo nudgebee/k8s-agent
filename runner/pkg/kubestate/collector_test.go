@@ -186,6 +186,115 @@ func TestPodDeletionAndStatusReason(t *testing.T) {
 	}
 }
 
+// One series per waiting container, with the reason Kubernetes gives, and none
+// for a running or terminated one.
+func TestContainerWaitingReason(t *testing.T) {
+	waiting := func(reason string) corev1.ContainerState {
+		return corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}
+	}
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	done := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Completed"}}
+	pods := []runtime.Object{
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "crash", UID: "u1"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning,
+				InitContainerStatuses: []corev1.ContainerStatus{{Name: "setup", State: done}},
+				ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", State: waiting("CrashLoopBackOff")}, {Name: "proxy", State: running}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "init", UID: "u2"},
+			Status: corev1.PodStatus{Phase: corev1.PodPending,
+				InitContainerStatuses: []corev1.ContainerStatus{{Name: "setup", State: waiting("CrashLoopBackOff")}},
+				ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", State: waiting("PodInitializing")}}}},
+		// A reason not in any list is reported as it is.
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "odd", UID: "u3"},
+			Status: corev1.PodStatus{Phase: corev1.PodPending, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", State: waiting("SomethingNew")}}}},
+	}
+	got := gather(t, pods...)
+	expect(t, got, "kube_pod_container_status_waiting_reason{container=app,namespace=ns,pod=crash,reason=CrashLoopBackOff,uid=u1}", 1)
+	expect(t, got, "kube_pod_container_status_waiting_reason{container=app,namespace=ns,pod=init,reason=PodInitializing,uid=u2}", 1)
+	expect(t, got, "kube_pod_container_status_waiting_reason{container=app,namespace=ns,pod=odd,reason=SomethingNew,uid=u3}", 1)
+	expect(t, got, "kube_pod_init_container_status_waiting_reason{container=setup,namespace=ns,pod=init,reason=CrashLoopBackOff,uid=u2}", 1)
+	var series []string
+	for k := range got {
+		if strings.Contains(k, "_waiting_reason{") {
+			series = append(series, k)
+		}
+	}
+	if len(series) != 4 {
+		t.Errorf("want 4 waiting series, got %d: %v", len(series), series)
+	}
+}
+
+// Only the Ready condition, with all three statuses, as in kube-state-metrics.
+func TestNodeReadyCondition(t *testing.T) {
+	node := func(name string, ready corev1.ConditionStatus) *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+			{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse}, {Type: corev1.NodeReady, Status: ready}}}}
+	}
+	got := gather(t, node("up", corev1.ConditionTrue), node("down", corev1.ConditionFalse), node("lost", corev1.ConditionUnknown))
+	for name, status := range map[string]string{"up": "true", "down": "false", "lost": "unknown"} {
+		for _, s := range []string{"true", "false", "unknown"} {
+			expect(t, got, "kube_node_status_condition{condition=Ready,node="+name+",status="+s+"}", boolValue(s == status))
+		}
+	}
+	for k := range got {
+		if strings.HasPrefix(k, "kube_node_status_condition{") && !strings.Contains(k, "condition=Ready") {
+			t.Errorf("condition other than Ready reported: %s", k)
+		}
+	}
+}
+
+// The version says the pod and node series are there, so it waits for both.
+func TestVersionWaitsForPodsAndNodes(t *testing.T) {
+	expect(t, gather(t), "kube_nudgebee_state_version{}", stateVersion)
+
+	for _, unsynced := range []string{"pods", "nodes"} {
+		f := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+		c := New(f, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		f.Start(ctx.Done())
+		f.WaitForCacheSync(ctx.Done())
+		c.synced[unsynced] = func() bool { return false }
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(c)
+		mfs, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mf := range mfs {
+			if mf.GetName() == "kube_nudgebee_state_version" {
+				t.Errorf("version published while %s has not synced", unsynced)
+			}
+		}
+	}
+
+	// Pods finish syncing in the middle of a scrape: it has no pod series, so
+	// it must not have the version either.
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "u"}}
+	f := informers.NewSharedInformerFactory(fake.NewSimpleClientset(pod), 0)
+	c := New(f, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.Start(ctx.Done())
+	f.WaitForCacheSync(ctx.Done())
+	asked := 0
+	c.synced["pods"] = func() bool { asked++; return asked > 1 }
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	for scrape, want := range []bool{false, true} {
+		mfs, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, mf := range mfs {
+			names[mf.GetName()] = true
+		}
+		if names["kube_pod_info"] != want || names["kube_nudgebee_state_version"] != want {
+			t.Errorf("scrape %d: pod series %v, version %v, want both %v", scrape, names["kube_pod_info"], names["kube_nudgebee_state_version"], want)
+		}
+	}
+}
+
 func TestOwnersAndWorkloads(t *testing.T) {
 	rs := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "web-7d9",
