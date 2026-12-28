@@ -1128,7 +1128,9 @@ No Secrets, no write verbs. Emitted as list items indented two spaces.
       - networking.k8s.io
     resources:
       - ingresses
+      - ipaddresses
       - networkpolicies
+      - servicecidrs
     verbs:
       - get
       - list
@@ -1146,7 +1148,9 @@ No Secrets, no write verbs. Emitted as list items indented two spaces.
   - apiGroups:
       - "scheduling.k8s.io"
     resources:
+      - podgroups
       - priorityclasses
+      - workloads
     verbs:
       - get
       - list
@@ -1160,6 +1164,7 @@ No Secrets, no write verbs. Emitted as list items indented two spaces.
       - csidrivers
       - csinodes
       - csistoragecapacities
+      - volumeattributesclasses
     verbs:
       - get
       - list
@@ -1168,6 +1173,7 @@ No Secrets, no write verbs. Emitted as list items indented two spaces.
   - apiGroups:
       - "coordination.k8s.io"
     resources:
+      - leasecandidates
       - leases
     verbs:
       - get
@@ -1195,7 +1201,11 @@ No Secrets, no write verbs. Emitted as list items indented two spaces.
   - apiGroups:
       - "admissionregistration.k8s.io"
     resources:
+      - mutatingadmissionpolicies
+      - mutatingadmissionpolicybindings
       - mutatingwebhookconfigurations
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
       - validatingwebhookconfigurations
     verbs:
       - get
@@ -1207,6 +1217,40 @@ No Secrets, no write verbs. Emitted as list items indented two spaces.
     resources:
       - flowschemas
       - prioritylevelconfigurations
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "resource.k8s.io"
+    resources:
+      - deviceclasses
+      - devicetaintrules
+      - resourceclaims
+      - resourceclaimtemplates
+      - resourceslices
+    verbs:
+      - get
+      - list
+      - watch
+
+  - apiGroups:
+      - "storagemigration.k8s.io"
+    resources:
+      - storageversionmigrations
+    verbs:
+      - get
+      - list
+      - watch
+
+  # Public certificates and signing requests only; private keys never reach
+  # these objects.
+  - apiGroups:
+      - "certificates.k8s.io"
+    resources:
+      - clustertrustbundles
+      - podcertificaterequests
     verbs:
       - get
       - list
