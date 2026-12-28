@@ -548,6 +548,26 @@ jobs:
           render --set clickhouse.timeseries.enabled=true | check on || fail "enabled: incomplete"
           render --set clickhouse.timeseries.enabled=true --set clickhouse.timeseries.applicationMetrics=false | grep "apps_ts" >/dev/null \
             && fail "applicationMetrics=false: pipeline rendered"
+          # workloadHttpMetrics: off unless set. The increases are summed, not the
+          # counters, and each collector pod writes its own series.
+          render --set clickhouse.timeseries.enabled=true | grep "workload_http_ts" >/dev/null \
+            && fail "workloadHttpMetrics default: pipeline rendered"
+          render --set clickhouse.timeseries.workloadHttpMetrics=true | grep "workload_http_ts" >/dev/null \
+            && fail "workloadHttpMetrics without timeseries: pipeline rendered"
+          render --set clickhouse.timeseries.enabled=true --set clickhouse.timeseries.workloadHttpMetrics=true \
+                 --set clickhouse.timeseries.clusterName=prod-eu | python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          col = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "nudgebee-agent-collector-timeseries")
+          ts = yaml.safe_load(col["data"]["timeseries.yaml"])
+          s = "/workload_http_ts"
+          p = ts["service"]["pipelines"]["metrics" + s]
+          assert p["processors"] == ["memory_limiter", "filter" + s, "cumulative_to_delta" + s, "metrics_transform" + s, "delta_to_cumulative" + s, "batch"], p
+          assert p["receivers"] == ["prometheus/node_agent_ts"], p
+          assert ts["processors"]["cumulative_to_delta" + s]["initial_value"] == "auto"
+          exp = ts["exporters"][p["exporters"][0]]
+          assert exp["external_labels"] == {"collector": "${env:HOSTNAME}", "cluster": "prod-eu"}, exp
+          ' || fail "workloadHttpMetrics=true: wrong pipeline"
           render --set clickhouse.timeseries.enabled=true --set opentelemetry-collector.enabled=false | check off \
             || fail "no bundled ClickHouse: timeseries rendered"
           # --reuse-values from a release without clickhouse.timeseries.
