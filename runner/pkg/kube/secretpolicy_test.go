@@ -34,6 +34,31 @@ func TestKubectl_RefusesSecretAccess(t *testing.T) {
 		"kubectl get secretproviderclasses -A",
 		"kubectl get spc -A",
 		"kubectl explain secret.data",
+		// Space-separated namespace flag bypass attempts (must still be refused).
+		"kubectl get secrets -n es",
+		"kubectl get es -n es",
+		"kubectl get -n es secrets",
+		"kubectl get --namespace es secrets",
+		"kubectl get pods,es -n es",
+		"kubectl -n es get secrets",
+		"kubectl get -l -n secrets",
+		"kubectl get --selector -n secrets",
+		"kubectl get --unknown -n secrets",
+		"kubectl get --unknown -n -n secrets",
+		"kubectl get --containers -n secrets",
+		"kubectl get -n -n secrets",
+		`kubectl get -n "" secrets`,
+		"kubectl get -n '' secrets",
+		"kubectl get -- -n secrets",
+		"kubectl get --unknown -- -n secrets",
+		"kubectl get -- -n,secrets",
+		"kubectl get -l -- -n=x,secrets",
+		"kubectl get -ln secrets",
+		"kubectl get -nes secrets",
+		"kubectl get -N secrets",
+		"kubectl get --NAMESPACE secrets",
+		"kubectl get secrets --namespace=es",
+		"kubectl get secrets -n=es",
 		// --raw paths to secrets, including a percent-encoded one.
 		"kubectl get --raw /api/v1/namespaces/app/secrets/db",
 		"kubectl get --raw=/api/v1/secrets",
@@ -80,6 +105,12 @@ func TestKubectl_WriteModeRefusesSecretMutations(t *testing.T) {
 		"kubectl patch secret x -p '{}'",
 		"kubectl edit secret x",
 		"kubectl create token default -n app",
+		"kubectl set env deployment/app --from=secret/db -n es",
+		"kubectl set env deployment/app --field-manager -- --from=secret/db",
+		"kubectl set env deployment/app --prefix -- --from=secret/db",
+		"kubectl set env deployment/app --containers -- --from=secret/db",
+		"kubectl delete secret x -n es",
+		"kubectl diff secret/x -n es",
 	} {
 		if _, err := k.Run(context.Background(), cmd); err == nil {
 			t.Errorf("%q: ran; want refused", cmd)
@@ -102,9 +133,58 @@ func TestKubectl_SecretPolicyAllowsNonSecretReads(t *testing.T) {
 		"kubectl get --raw /metrics",
 		"kubectl auth can-i get secrets",
 		"kubectl logs deploy/api -n app",
+		// Namespaces colliding with CRD short names (es, ss, css, spc, spcs).
+		"kubectl get pods -n es",
+		"kubectl get pods -n ss",
+		"kubectl get pods -n css",
+		"kubectl get pods -n spc",
+		"kubectl get pods -n spcs",
+		"kubectl get pods --namespace es",
+		"kubectl get pods --namespace ss",
+		"kubectl get pods --namespace=es",
+		"kubectl get pods -n=es",
+		"kubectl get pods -nes",
+		`kubectl get pods -n "es"`,
+		"kubectl -n es get pods",
+		"kubectl --namespace es get pods",
+		"kubectl get pods -o yaml -n es",
+		"kubectl get pods -l app=foo -n es",
+		"kubectl get pods --no-headers -n es",
+		"kubectl get pods --show-labels -n es",
+		"kubectl get pods -wn es",
+		"kubectl get pods -Rn es",
+		"kubectl describe pod foo -n es",
+		"kubectl top pods -n es",
 	} {
 		if _, err := k.Run(context.Background(), cmd); err != nil {
 			t.Errorf("%q: refused: %v", cmd, err)
+		}
+	}
+}
+
+func TestScopedKubectl_SecretPolicyNamespaceHandling(t *testing.T) {
+	for _, cmd := range []string{
+		"kubectl get pods -n es",
+		"kubectl get pods --namespace ss",
+		"kubectl -n es get pods",
+		"kubectl delete pod foo -n es",
+		"kubectl scale deployment/api --replicas=2 -n es",
+	} {
+		if _, err := parseScoped(cmd); err != nil {
+			t.Errorf("parseScoped(%q) refused: %v", cmd, err)
+		}
+	}
+	for _, cmd := range []string{
+		"kubectl get secrets -n es",
+		"kubectl get -n es secrets",
+		"kubectl get -l -n secrets",
+		"kubectl get -n -n secrets",
+		`kubectl get -n "" secrets`,
+		"kubectl get -ln secrets",
+		"kubectl delete secret x -n es",
+	} {
+		if _, err := parseScoped(cmd); err == nil {
+			t.Errorf("parseScoped(%q) allowed; want refused", cmd)
 		}
 	}
 }

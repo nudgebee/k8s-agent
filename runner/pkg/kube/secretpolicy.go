@@ -69,7 +69,7 @@ var resourceTakingVerbs = map[string]struct{}{
 	"get": {}, "describe": {}, "top": {}, "explain": {}, "wait": {},
 	"create": {}, "delete": {}, "edit": {}, "apply": {}, "replace": {},
 	"scale": {}, "rollout": {}, "set": {},
-	"label": {}, "annotate": {}, "patch": {},
+	"label": {}, "annotate": {}, "patch": {}, "diff": {},
 }
 
 // mountedSecretPaths are where kubelet mounts ServiceAccount tokens and Secret
@@ -111,28 +111,156 @@ func checkSecretAccess(verb string, args []string) error {
 	return nil
 }
 
-// secretBearingKindIn returns the first secret-bearing kind named by a
-// non-flag token, or "". Each token is split on `,` first (`pods,secrets`),
-// then stripped of `/name` and `.group` (`secret/x`, `secrets.v1.`).
-//
-// Flag values are scanned too, since we do not track which flags take one: a
-// namespace literally named `secrets` (or `es`, `ss`) is refused. Accepted:
-// a false refusal is a clear error, a miss is a leak.
-func secretBearingKindIn(args []string) string {
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			continue
+// pflag parse-state bitmask for secretBearingKindIn. Tracking the full set of
+// reachable states (rather than guessing unknown flag arity) lets us skip a
+// space-separated `-n <ns>` / `--namespace <ns>` value if and only if every
+// possible parse of preceding flags agrees that this token is the namespace
+// value (`states == secretKindStNsVal`).
+const (
+	secretKindStReady   uint8 = 1 << iota // flag or positional expected (before `--`)
+	secretKindStVal                       // value of a non-namespace flag expected
+	secretKindStNsVal                     // value of `-n` / `--namespace` expected
+	secretKindStAfterDD                   // `--` ended flag parsing; remaining args are positional
+)
+
+// secretKindBoolLongFlags are kubectl long flags verified to be boolean across
+// all 17 resource-taking verbs and their subcommands. Any flag that takes a
+// value on any resource-taking verb (such as `--containers`, which is boolean
+// on `top pods` but string on `set env` / `set resources`, or `--dry-run`) MUST
+// NOT appear here; unlisted booleans merely fail closed immediately before `-n`.
+// Note: `-w` in boolShorthands is value-taking on `kubectl proxy` (`--www`),
+// which is outside resourceTakingVerbs and containerCommandVerbs.
+var secretKindBoolLongFlags = map[string]bool{
+	"--all": true, "--all-namespaces": true,
+	"--disable-compression": true, "--force": true, "--force-conflicts": true,
+	"--help": true, "--ignore-not-found": true, "--insecure-skip-tls-verify": true,
+	"--list": true, "--local": true, "--match-server-version": true,
+	"--no-headers": true, "--now": true, "--overwrite": true, "--prune": true,
+	"--recursive": true, "--server-print": true, "--server-side": true,
+	"--show-events": true, "--show-kind": true, "--show-labels": true,
+	"--show-managed-fields": true, "--show-swap": true, "--sum": true,
+	"--use-protocol-buffers": true, "--wait": true, "--warnings-as-errors": true,
+	"--watch": true, "--watch-only": true,
+}
+
+// isNamespaceFlag reports whether flag (without `=value`) is `-n`,
+// `--namespace`, or a single-dash cluster of verified boolShorthands ending in
+// `n` (such as `-wn`, `-Rn`). Exact case: `-N` and `--NAMESPACE` are not
+// namespace flags.
+func isNamespaceFlag(flag string) bool {
+	if flag == "-n" || normalizeFlag(flag) == "--namespace" {
+		return true
+	}
+	if len(flag) < 2 || flag[0] != '-' || flag[1] == '-' || flag[len(flag)-1] != 'n' {
+		return false
+	}
+	for i := 1; i < len(flag)-1; i++ {
+		if !boolShorthands[flag[i]] {
+			return false
 		}
-		for _, part := range strings.Split(a, ",") {
-			part, _, _ = strings.Cut(part, "/")
-			part, _, _ = strings.Cut(part, ".")
-			part = strings.ToLower(part)
-			if _, ok := secretBearingKinds[part]; ok {
-				return part
+	}
+	return true
+}
+
+// isBoolShortCluster reports whether tok is a single-dash cluster composed
+// solely of verified boolShorthands (never consuming the next argument).
+func isBoolShortCluster(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' || tok[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		if !boolShorthands[tok[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+// secretBearingKindIn returns the first secret-bearing kind named by a
+// positional token or `--flag=value` (`--from=secret/db`), or "". Each checked
+// value is split on `,` first (`pods,secrets`), then stripped of `/name` and
+// `.group` (`secret/x`, `secrets.v1.`).
+//
+// Inline `--namespace=`, `-n=`, and `--context=` values are bound to the flag
+// itself and skipped (split mode still rejects `--context` in
+// checkSplitModeArgs). A space-separated `-n <ns>` / `--namespace <ns>` value
+// is skipped only when the pflag state machine proves the token is
+// unconditionally consumed as the namespace value (never after `--`, never
+// when an unknown or value-taking flag immediately precedes `-n`).
+func secretBearingKindIn(args []string) string {
+	states := secretKindStReady
+	for _, a := range args {
+		if states != secretKindStNsVal {
+			if kind := secretKindInArg(a, states); kind != "" {
+				return kind
+			}
+		}
+		states = stepSecretKindState(states, a)
+	}
+	return ""
+}
+
+func secretKindInArg(a string, states uint8) string {
+	if !strings.HasPrefix(a, "-") {
+		return secretKindInToken(a)
+	}
+	// When `--` may already have ended flag parsing (AfterDD or Ready|AfterDD),
+	// check the raw token as positional (e.g. `kubectl get -- -n,secrets`).
+	if states&secretKindStAfterDD != 0 {
+		if kind := secretKindInToken(a); kind != "" {
+			return kind
+		}
+	}
+	// When flag parsing is still reachable (not strictly AfterDD), check inline
+	// `--flag=value` (e.g. `--field-manager -- --from=secret/db`), skipping
+	// `-n=`, `--namespace=`, and `--context=`.
+	if states != secretKindStAfterDD {
+		if flag, v, hasEq := strings.Cut(a, "="); hasEq {
+			if !isNamespaceFlag(flag) && normalizeFlag(flag) != "--context" {
+				return secretKindInToken(v)
 			}
 		}
 	}
 	return ""
+}
+
+func secretKindInToken(a string) string {
+	for _, part := range strings.Split(a, ",") {
+		part, _, _ = strings.Cut(part, "/")
+		part, _, _ = strings.Cut(part, ".")
+		part = strings.ToLower(part)
+		if _, ok := secretBearingKinds[part]; ok {
+			return part
+		}
+	}
+	return ""
+}
+
+func stepSecretKindState(states uint8, tok string) uint8 {
+	var next uint8
+	if states&secretKindStAfterDD != 0 {
+		next |= secretKindStAfterDD
+	}
+	if states&(secretKindStVal|secretKindStNsVal) != 0 {
+		next |= secretKindStReady
+	}
+	if states&secretKindStReady != 0 {
+		switch {
+		case tok == "--":
+			next |= secretKindStAfterDD
+		case !strings.HasPrefix(tok, "-") || tok == "-" || strings.Contains(tok, "="):
+			next |= secretKindStReady
+		case isNamespaceFlag(tok):
+			next |= secretKindStNsVal
+		case secretKindBoolLongFlags[normalizeFlag(tok)] || isBoolShortCluster(tok):
+			next |= secretKindStReady
+		default:
+			// Value-taking or unknown non-`=` flag: could consume 0 or 1
+			// following argument under pflag, so stay fail-closed.
+			next |= secretKindStReady | secretKindStVal
+		}
+	}
+	return next
 }
 
 // checkRawPaths refuses `--raw PATH` / `--raw=PATH` when PATH addresses a
