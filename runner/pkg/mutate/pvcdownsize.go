@@ -19,7 +19,7 @@
 //	              Point of no return = deleting the original PVC; before that we
 //	              flip the PV reclaim policy to Retain so a second copy survives.
 //
-// The data copy runs in a transient "ubuntu" mover pod (cp -a) in the
+// The data copy runs in a transient mover pod (Red Hat UBI, cp -a) in the
 // workload's namespace, exec'd over SPDY. The agent ServiceAccount therefore
 // needs: pods create/get/delete + pods/exec; pvc get/create/delete; pv
 // get/patch/delete; deployments/statefulsets get/update/list; storageclasses
@@ -42,7 +42,7 @@ import (
 )
 
 const (
-	defaultMoverImage     = "ubuntu"
+	defaultMoverImage     = "registry.access.redhat.com/ubi9/ubi-minimal:9.8-1794186349"
 	pvcScalerAnnotation   = "NudgebeeDiskScaler" // key == value, marks PVCs we create
 	defaultOpTimeout      = 300 * time.Second    // per-stage ceiling (pvc-delete, pod-running)
 	defaultPodTermTimeout = 300 * time.Second
@@ -51,7 +51,8 @@ const (
 )
 
 // moverImageName resolves the data-mover image: explicit override (tests) >
-// MOVER_IMAGE env (air-gapped clusters that mirror images) > "ubuntu".
+// MOVER_IMAGE env (chart runner.moverImage) > defaultMoverImage. The image needs
+// bash, sleep, timeout and a cp that supports -a.
 func (m *Mutator) moverImageName() string {
 	if m.moverImageOverride != "" {
 		return m.moverImageOverride

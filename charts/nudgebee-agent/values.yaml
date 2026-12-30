@@ -147,6 +147,10 @@ runner:
   # The agent substitutes `{}` for the variant (bpf, jvm, python, perf, ruby).
   # Surfaces as PROFILER_IMAGE; leave empty to fall back to the binary default.
   profilerImage: "ghcr.io/nudgebee/application-profiler-{}:e1a00b7"
+  # Image of the short-lived pod that copies data when a volume is shrunk
+  # (rightsize_pvc). Needs bash, sleep, timeout and cp -a. Surfaces as MOVER_IMAGE;
+  # leave empty to fall back to the binary default, which is this same image.
+  moverImage: "registry.access.redhat.com/ubi9/ubi-minimal:9.8-1794186349"
   imagePullPolicy: IfNotPresent
   # Expose net/http/pprof on the runner HTTP listener (surfaces as
   # PPROF_ENABLED). Off by default — the endpoints are unauthenticated;

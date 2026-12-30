@@ -363,6 +363,17 @@ Runner container template. Invoked with root context: include "nudgebee.runner.c
     - name: PROFILER_IMAGE
       value: {{ .Values.runner.profilerImage | quote }}
     {{- end }}
+    {{- /* Skipped when additional_env_vars already sets it: private-registry installs do. */}}
+    {{- $moverSet := false }}
+    {{- if kindIs "slice" .Values.runner.additional_env_vars }}
+    {{- range .Values.runner.additional_env_vars }}
+    {{- if and (kindIs "map" .) (eq (toString (get . "name")) "MOVER_IMAGE") }}{{ $moverSet = true }}{{ end }}
+    {{- end }}
+    {{- end }}
+    {{- if and .Values.runner.moverImage (not $moverSet) }}
+    - name: MOVER_IMAGE
+      value: {{ .Values.runner.moverImage | quote }}
+    {{- end }}
     {{- if .Values.runner.triggerRateLimits }}
     - name: TRIGGER_RATE_LIMITS
       value: {{ .Values.runner.triggerRateLimits | quote }}
