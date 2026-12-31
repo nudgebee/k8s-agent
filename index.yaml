@@ -356,6 +356,49 @@ entries:
       charts.openshift.io/provider: NudgeBee
       charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
     apiVersion: v2
+    appVersion: 0.1.35-rc-11
+    created: "2026-12-31T08:17:49.681527758Z"
+    dependencies:
+    - condition: opentelemetry-collector.enabled
+      name: opentelemetry-collector
+      repository: https://open-telemetry.github.io/opentelemetry-helm-charts
+      version: 0.171.1
+    description: NudgeBee Kubernetes agent — connects your cluster to the NudgeBee
+      backend for observability, cost, and incident automation.
+    digest: 3d7b25dab7e3c11b1991f0b6bd1de676277e2b5f89f7d5b0d7cb0e619ff440b5
+    home: https://github.com/nudgebee/k8s-agent
+    icon: https://docs.nudgebee.com/img/logo.svg
+    keywords:
+    - kubernetes
+    - observability
+    - opentelemetry
+    - monitoring
+    - clickhouse
+    - kubewatch
+    - sre
+    kubeVersion: '>=1.24.0-0'
+    maintainers:
+    - email: support@nudgebee.com
+      name: NudgeBee
+      url: https://nudgebee.com
+    name: nudgebee-agent
+    sources:
+    - https://github.com/nudgebee/k8s-agent
+    type: application
+    urls:
+    - https://github.com/nudgebee/k8s-agent/releases/download/nudgebee-agent-0.1.35-rc-11/nudgebee-agent-0.1.35-rc-11.tgz
+    version: 0.1.35-rc-11
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/links: |
+        - name: Documentation
+          url: https://docs.nudgebee.com/docs/installation/agent/installation/
+        - name: Source
+          url: https://github.com/nudgebee/k8s-agent
+      charts.openshift.io/name: NudgeBee Agent
+      charts.openshift.io/provider: NudgeBee
+      charts.openshift.io/supportedOpenShiftVersions: '>=4.14'
+    apiVersion: v2
     appVersion: 0.1.35-rc-10
     created: "2026-12-29T18:12:20.206130601Z"
     dependencies:
@@ -8384,4 +8427,4 @@ entries:
     urls:
     - https://nudgebee.github.io/k8s-agent/nudgebee-agent-0.0.0.tgz
     version: 0.0.0
-generated: "2026-12-29T18:12:20.206653943Z"
+generated: "2026-12-31T08:17:49.682207888Z"
