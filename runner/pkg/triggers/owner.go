@@ -12,10 +12,9 @@ import (
 // We only have the current obj from kubewatch — we don't fetch parent
 // objects from the API server because the matcher path is hot and we
 // want zero K8s API calls. That limits us to one walk step. The
-// ReplicaSet → Deployment/Rollout derivation is heuristic (strip the
-// pod-template-hash suffix from the ReplicaSet name, with the
-// rollouts-pod-template-hash label distinguishing Argo Rollout pods);
-// same heuristic the legacy implementation uses.
+// ReplicaSet → Deployment/Rollout step strips the hash named by the Pod's
+// own pod-template-hash label (rollouts-pod-template-hash for an Argo
+// Rollout) from the ReplicaSet name.
 //
 // Returns zero OwnerRef when no controlling owner is set (bare Pod,
 // no-controller resource).
@@ -55,11 +54,10 @@ func ResolveOwner(obj map[string]any) OwnerRef {
 
 // canonicalOwner normalizes the (kind, name) pair to the top-level
 // workload. ReplicaSet names are derived from their owning Deployment
-// (or Argo Rollout) by appending a `-<10-char-hash>` suffix, so we
-// strip that to get the controller name. Other kinds pass through
-// unchanged. labels are the owned object's labels, used to tell a
-// Rollout-owned ReplicaSet from a Deployment-owned one without an API
-// call.
+// (or Argo Rollout) by appending a `-<hash>` suffix, so we strip that to
+// get the controller name. Other kinds pass through unchanged. labels are
+// the owned object's labels: they carry the hash, and tell a Rollout-owned
+// ReplicaSet from a Deployment-owned one, without an API call.
 func canonicalOwner(kind, name string, labels map[string]any) OwnerRef {
 	lk := strings.ToLower(kind)
 	switch lk {
@@ -71,7 +69,14 @@ func canonicalOwner(kind, name string, labels map[string]any) OwnerRef {
 		if hash, _ := labels["rollouts-pod-template-hash"].(string); hash != "" {
 			return OwnerRef{Name: strings.TrimSuffix(name, "-"+hash), Kind: "rollout"}
 		}
-		// "web-7f9d8c5b6" → "web".
+		// The Deployment controller puts the same hash in the name and in the
+		// label, so this is exact for a hash of any length: "web-f5678b6" → "web".
+		if hash, _ := labels["pod-template-hash"].(string); hash != "" {
+			if base, ok := strings.CutSuffix(name, "-"+hash); ok {
+				return OwnerRef{Name: base, Kind: "deployment"}
+			}
+		}
+		// No label to go by: guess from the shape of the name.
 		return OwnerRef{Name: stripPodTemplateHash(name), Kind: "deployment"}
 	case "deployment", "daemonset", "statefulset", "job", "cronjob",
 		"rollout", "horizontalpodautoscaler", "node":
@@ -84,11 +89,12 @@ func canonicalOwner(kind, name string, labels map[string]any) OwnerRef {
 	}
 }
 
-// podTemplateHashSuffix matches the hash suffix the Deployment controller
-// appends to ReplicaSet names: `-<10 chars [bcdfghjklmnpqrstvwxz2456789]>`.
-// The character set is the controller's hash alphabet (rand_string in
-// k8s.io/apimachinery/pkg/util/rand). 10 chars is the current length, but
-// the regex is permissive (8-12) to tolerate older clusters.
+// podTemplateHashSuffix matches the usual shape of the hash suffix the
+// Deployment controller appends to ReplicaSet names, in the controller's hash
+// alphabet (SafeEncodeString in k8s.io/apimachinery/pkg/util/rand). It is only
+// the fallback for an object without the pod-template-hash label: about 1
+// rollout in 400 gets a hash of 7 characters or fewer, which it misses, and
+// matching those by shape would start cutting real names.
 var podTemplateHashSuffix = regexp.MustCompile(`-[bcdfghjklmnpqrstvwxz2456789]{8,12}$`)
 
 func stripPodTemplateHash(name string) string {
