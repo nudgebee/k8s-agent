@@ -1617,6 +1617,36 @@ func TestResolveOwner_ReplicaSetStripsHash(t *testing.T) {
 	}
 }
 
+func TestResolveOwner_DeploymentPodViaLabel(t *testing.T) {
+	// The hash is usually 9 or 10 characters but can be shorter, so its length
+	// says nothing: the pod-template-hash label is the exact suffix to strip.
+	for _, tc := range []struct{ name, rs, label, want string }{
+		{"7-char hash", "payments-api-f5678b6", "f5678b6", "payments-api"},
+		{"4-char hash", "payments-api-f567", "f567", "payments-api"},
+		{"10-char hash", "oom-worker-7bbdb46cff", "7bbdb46cff", "oom-worker"},
+		{"own name ends in a short part", "api-v2-7bbdb46cff", "7bbdb46cff", "api-v2"},
+		{"own name ends in a hash-like part", "api-bcdfghjkl-f5678b6", "f5678b6", "api-bcdfghjkl"},
+		{"label is not the suffix", "web-7f9d8c5b6", "1234567890", "web"},
+		{"no label, short part kept", "api-v2", "", "api-v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			labels := map[string]any{"app": "x"}
+			if tc.label != "" {
+				labels["pod-template-hash"] = tc.label
+			}
+			o := ResolveOwner(map[string]any{"metadata": map[string]any{
+				"labels": labels,
+				"ownerReferences": []any{
+					map[string]any{"kind": "ReplicaSet", "name": tc.rs, "controller": true},
+				},
+			}})
+			if o.Name != tc.want || o.Kind != "deployment" {
+				t.Errorf("owner = %+v; want {%s deployment}", o, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveOwner_RolloutPodViaLabel(t *testing.T) {
 	// Argo Rollout pods carry rollouts-pod-template-hash instead of
 	// pod-template-hash; the RS owner must resolve to the Rollout, not
