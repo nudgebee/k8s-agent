@@ -146,7 +146,7 @@ runner:
   # Image template the pod_profiler action launches debugger pods from.
   # The agent substitutes `{}` for the variant (bpf, jvm, python, perf, ruby).
   # Surfaces as PROFILER_IMAGE; leave empty to fall back to the binary default.
-  profilerImage: "ghcr.io/nudgebee/application-profiler-{}:e1a00b7"
+  profilerImage: "ghcr.io/nudgebee/application-profiler-{}:0.2.0"
   # Image of the short-lived pod that copies data when a volume is shrunk
   # (rightsize_pvc). Needs bash, sleep, timeout and cp -a. Surfaces as MOVER_IMAGE;
   # leave empty to fall back to the binary default, which is this same image.
