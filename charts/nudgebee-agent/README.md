@@ -91,14 +91,29 @@ refuses every scan with node access.
 
 On the bundled ClickHouse the runner adds a projection, `nb_labels_v1`, to the logs table. It is an hourly summary of the Kubernetes labels (namespace, workload, pod, container, node, stream, file), which the Logs page reads to list a label's values instead of reading every log line. ClickHouse fills it as logs arrive; logs written before it existed are still read the slow way until they expire.
 
-To remove it, set the runner variable with `--set-string` (a plain `--set` renders `false` unquoted, which Kubernetes refuses as an env value):
+To remove it, set the runner variable `CLICKHOUSE_LOGS_LABEL_PROJECTION` to `"false"`. Helm replaces the list `runner.additional_env_vars` instead of adding to it, so put the whole list in a values file, with the chart's three defaults and any entries of your own (`helm get values nudgebee-agent -n nudgebee-agent` shows them):
 
-```sh
-helm upgrade nudgebee-agent nudgebee-agent/nudgebee-agent -n nudgebee-agent --reset-then-reuse-values \
-  --set 'runner.additional_env_vars[0].name=CLICKHOUSE_LOGS_LABEL_PROJECTION' \
-  --set-string 'runner.additional_env_vars[0].value=false'
+```yaml
+# runner-env.yaml
+runner:
+  additional_env_vars:
+    - name: CLICKHOUSE_PORT
+      value: "8123"
+    - name: CLICKHOUSE_USER
+      value: default
+    - name: CLICKHOUSE_DB
+      value: default
+    # your own entries, if you have any
+    - name: CLICKHOUSE_LOGS_LABEL_PROJECTION
+      value: "false"
 ```
 
-If `runner.additional_env_vars` already has entries, use the next free index instead of `0`, or the first entry is replaced. The runner then drops the projection within a minute. Any value other than `true` drops it. The runner does not touch a ClickHouse set with `CLICKHOUSE_HOST`; there, run `ALTER TABLE otel_logs ADD PROJECTION nb_labels_v1 (…)` with the statement in `runner/pkg/clickhouse/projection.go` if you want it.
+```sh
+helm upgrade nudgebee-agent nudgebee-agent/nudgebee-agent -n nudgebee-agent --reset-then-reuse-values -f runner-env.yaml
+```
+
+Do not add `--set 'runner.additional_env_vars[N]…'` to this command instead: it drops the entries the release already has, whatever the index.
+
+The runner then drops the projection within a minute. Any value other than `true` drops it. The runner does not touch a ClickHouse set with `CLICKHOUSE_HOST`; there, run `ALTER TABLE otel_logs ADD PROJECTION nb_labels_v1 (…)` with the statement in `runner/pkg/clickhouse/projection.go` if you want it.
 
 All settings are in `values.yaml`. Full guide: <https://docs.nudgebee.com/docs/installation/agent/installation/>
