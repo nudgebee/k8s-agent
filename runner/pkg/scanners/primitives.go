@@ -46,6 +46,9 @@ func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (
 	if err := validatePodSettings(spec, r.NodeAccessImages); err != nil {
 		return nil, fmt.Errorf("schedule_k8s_job: %w", err)
 	}
+	if err := validateEgress(spec.EgressTo); err != nil {
+		return nil, fmt.Errorf("schedule_k8s_job: %w", err)
+	}
 
 	active, err := r.listManagedJobs(ctx)
 	if err != nil {
@@ -91,9 +94,13 @@ func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (
 			job.Spec.Template.Spec.ImagePullSecrets = append(
 				job.Spec.Template.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: s.Name})
 		}
-		if len(pendingPullSecrets) > 0 {
-			job.Spec.Suspend = ptr.To(true)
-		}
+	}
+	// A confined Job is created suspended for the same reason: its NetworkPolicy
+	// is owned by the Job, so it can only be created once the Job exists, and the
+	// pod must not run before the policy does.
+	suspended := len(pendingPullSecrets) > 0 || len(spec.EgressTo) > 0
+	if suspended {
+		job.Spec.Suspend = ptr.To(true)
 	}
 
 	created, err := r.Client.BatchV1().Jobs(r.Namespace).Create(ctx, job, metav1.CreateOptions{})
@@ -101,21 +108,18 @@ func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (
 		return nil, fmt.Errorf("schedule_k8s_job: create: %w", err)
 	}
 
+	if len(spec.EgressTo) > 0 {
+		if err := r.createEgressPolicy(ctx, spec.EgressTo, created); err != nil {
+			r.deleteSuspendedJob(ctx, created.Name)
+			return nil, fmt.Errorf("schedule_k8s_job: confine egress: %w", err)
+		}
+	}
 	if len(pendingPullSecrets) > 0 {
 		r.createOwnedSecrets(ctx, pendingPullSecrets, created)
+	}
+	if suspended {
 		if err := r.resumeJob(ctx, created.Name); err != nil {
-			// Couldn't release the Job; delete it so we don't leave a suspended Job
-			// idling forever (its owned pull-secret copies are GC'd along with it).
-			// resumeJob most often fails because ctx was cancelled/timed out, so the
-			// cleanup Delete must run on a detached (but still bounded) context —
-			// reusing ctx would make the Delete fail immediately and leak the Job.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer cancel()
-			if delErr := r.Client.BatchV1().Jobs(r.Namespace).Delete(cleanupCtx, created.Name,
-				metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationBackground)}); delErr != nil {
-				slog.Error("schedule_k8s_job: failed to delete suspended job after resume failure; it will idle until manual cleanup",
-					"job_name", created.Name, "error", delErr)
-			}
+			r.deleteSuspendedJob(ctx, created.Name)
 			return nil, fmt.Errorf("schedule_k8s_job: resume suspended job: %w", err)
 		}
 	}
@@ -127,6 +131,7 @@ func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (
 		"image", spec.Image,
 		"args", spec.Args,
 		"host_pid", spec.HostPID,
+		"egress_targets", len(spec.EgressTo),
 		"service_account", created.Spec.Template.Spec.ServiceAccountName,
 	)
 
@@ -135,6 +140,20 @@ func (r *Runner) handleScheduleJob(ctx context.Context, params map[string]any) (
 		"job_name": created.Name,
 		"job_uuid": jobUUID,
 	}, nil
+}
+
+// deleteSuspendedJob deletes a Job that could not be released, so it does not
+// idle forever; what it owns (pull-secret copies, its NetworkPolicy) is GC'd
+// with it. Setup most often fails because ctx was cancelled or timed out, so
+// the Delete runs on a detached but bounded context.
+func (r *Runner) deleteSuspendedJob(ctx context.Context, jobName string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := r.Client.BatchV1().Jobs(r.Namespace).Delete(cleanupCtx, jobName,
+		metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationBackground)}); err != nil {
+		slog.Error("schedule_k8s_job: failed to delete suspended job; it will idle until manual cleanup",
+			"job_name", jobName, "error", err)
+	}
 }
 
 // resumeJob clears spec.suspend so the Job controller starts the Job's pod. Used
