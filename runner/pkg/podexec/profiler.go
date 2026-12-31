@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -841,22 +842,31 @@ func profilingToolForOutput(lang ProgrammingLanguage, output OutputType) Profili
 // /debug/pprof endpoint could not be read, as opposed to the profiler or
 // the process failing.
 type pprofEndpointFailure struct {
-	// Port is the port the profiler tried; empty when its error named none.
-	Port string
+	// Ports are the ports the profiler tried; empty when its error named none.
+	Ports []string
 	// Status is the HTTP status the endpoint answered with; 0 when it did
-	// not answer.
+	// not answer, or when the profiler did not say (see Denied).
 	Status int
+	// Denied is set when the endpoint wants credentials and the profiler did
+	// not say whether it answered 401 or 403.
+	Denied bool
 	// Reset is set when the port took the connection and dropped it without
 	// an HTTP answer — what a gRPC or other non-HTTP/1.1 listener does.
 	Reset bool
 }
 
 func (f pprofEndpointFailure) String() string {
+	if len(f.Ports) > 1 {
+		// Each port failed its own way, so no single cause covers them all.
+		return "the profiler could not read /debug/pprof on any port it tried (:" + strings.Join(f.Ports, ", :") + ")"
+	}
 	on := ""
-	if f.Port != "" {
-		on = " on :" + f.Port
+	if len(f.Ports) == 1 {
+		on = " on :" + f.Ports[0]
 	}
 	switch {
+	case f.Denied:
+		return "the pprof endpoint" + on + " requires authentication"
 	case f.Status == 401:
 		return "the pprof endpoint" + on + " requires authentication (HTTP 401)"
 	case f.Status == 403:
@@ -871,13 +881,26 @@ func (f pprofEndpointFailure) String() string {
 	}
 }
 
+// The profiler's errors come in two wordings, and operators can pin an image
+// with either. Up to application-profiler 0.1.1 it quoted wget's output. Since
+// then it explains 401/403, 404 and a refused connection itself (function
+// pprofScrapeError in its go_pprof.go) and quotes wget or curl for the rest.
 var (
-	pprofPortRe   = regexp.MustCompile(`:(\d+)/debug/pprof/`)
+	// pprofScrapeRe matches an error about reading the endpoint, as opposed
+	// to one from finding or entering the target.
+	pprofScrapeRe = regexp.MustCompile(`/debug/pprof|no listening port found|the pprof endpoint on :\d+|nothing listening on :\d+`)
+	// pprofPortRe finds each port tried, in the scraped URL or in the
+	// profiler's own wording ("… on :8080").
+	pprofPortRe   = regexp.MustCompile(`(?://127\.0\.0\.1:| on :)(\d+)`)
 	pprofStatusRe = regexp.MustCompile(`(?:HTTP/\d(?:\.\d)? |ERROR )(401|403|404)\b`)
+	// The profiler words 401 and 403 the same.
+	pprofDeniedRe    = regexp.MustCompile(`the pprof endpoint on :\d+ requires authentication`)
+	pprofNoHandlerRe = regexp.MustCompile(`no /debug/pprof handler on :\d+`)
 	// busybox wget says "can't connect to remote host (…): Connection
-	// refused"; the profiler says "no listening port found" when it cannot
-	// tell which port the process serves on.
-	pprofRefusedRe = regexp.MustCompile(`(?i)connection refused|can't connect to remote host|no listening port found`)
+	// refused"; the profiler says "nothing listening on :8080", or "no
+	// listening port found" when it cannot tell which port the process
+	// serves on.
+	pprofRefusedRe = regexp.MustCompile(`(?i)connection refused|can't connect to remote host|nothing listening on :\d+|no listening port found`)
 	// busybox wget says "error getting response: Connection reset by peer"
 	// when the port is not an HTTP/1.1 server. The profiler scrapes the
 	// first port the process listens on, which is often a gRPC one.
@@ -887,15 +910,26 @@ var (
 // classifyPprofFailure reads the profiler's error for a Go pprof run and
 // reports whether it failed on the endpoint itself: an HTTP 401/403/404 from
 // /debug/pprof, no listener on the port it tried, or a port that does not
-// speak HTTP.
+// speak HTTP. The profiler may have tried several ports or processes; one
+// such failure among them is enough.
 func classifyPprofFailure(reason string) (pprofEndpointFailure, bool) {
 	var f pprofEndpointFailure
-	if m := pprofPortRe.FindStringSubmatch(reason); m != nil {
-		f.Port = m[1]
+	for _, m := range pprofPortRe.FindAllStringSubmatch(reason, -1) {
+		if !slices.Contains(f.Ports, m[1]) {
+			f.Ports = append(f.Ports, m[1])
+		}
 	}
+	// A guessed port's error carries "no listening port found" in front of
+	// what that port answered, so the answers are checked first.
 	switch {
-	case !strings.Contains(reason, "/debug/pprof") && !strings.Contains(reason, "no listening port found"):
+	case !pprofScrapeRe.MatchString(reason):
 		// Not the endpoint scrape that failed.
+	case pprofDeniedRe.MatchString(reason):
+		f.Denied = true
+		return f, true
+	case pprofNoHandlerRe.MatchString(reason):
+		f.Status = 404
+		return f, true
 	case pprofStatusRe.MatchString(reason):
 		f.Status, _ = strconv.Atoi(pprofStatusRe.FindStringSubmatch(reason)[1])
 		return f, true

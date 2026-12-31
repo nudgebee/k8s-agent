@@ -1,6 +1,7 @@
 package podexec
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"strings"
@@ -25,6 +26,17 @@ import (
 const testPprof401 = `failed to fetch CPU profile for PID 7: failed to nsenter+wget ` +
 	`"http://127.0.0.1:6060/debug/pprof/profile?seconds=10" error wget: server returned error: ` +
 	`HTTP/1.1 401 Unauthorized` + "\n" + `: exit status 1`
+
+// The profiler explains these failures in its own words since
+// application-profiler 04f4a18, and tries every listening port since 0.2.0.
+const (
+	testPprofDenied    = `PID 7: failed to fetch CPU profile: the pprof endpoint on :6060 requires authentication`
+	testPprofNoHandler = `PID 7: failed to fetch CPU profile: no /debug/pprof handler on :8080 (is net/http/pprof registered?)`
+	testPprofRefused   = `PID 7: failed to fetch CPU profile: nothing listening on :8080`
+	testPprofAllPorts  = `PID 7: none of the listening ports serves /debug/pprof: ` +
+		`no /debug/pprof handler on :8080 (is net/http/pprof registered?); ` +
+		`no /debug/pprof handler on :9090 (is net/http/pprof registered?)`
+)
 
 // profileTarget is a scheduled, running target pod and its node.
 func profileTarget() []runtime.Object {
@@ -494,8 +506,51 @@ func TestClassifyPprofFailure(t *testing.T) {
 			ok: true, want: "the target reset the connection to its pprof endpoint on :8080 without answering — that port does not serve /debug/pprof over HTTP"},
 		{name: "no port", reason: "failed to find listening port: no listening port found for PID",
 			ok: true, want: "nothing in the target accepted a connection to its pprof endpoint"},
+
+		// The profiler's own wording. It reports 401 and 403 alike, so the
+		// message must not name either.
+		{name: "reworded 401 or 403", reason: testPprofDenied,
+			ok: true, want: "the pprof endpoint on :6060 requires authentication"},
+		{name: "reworded 404", reason: testPprofNoHandler,
+			ok: true, want: "the target serves no /debug/pprof on :8080 (HTTP 404)"},
+		{name: "reworded 404 on a heap profile", reason: `PID 7: failed to fetch heap profile: no /debug/pprof handler on :8080 (is net/http/pprof registered?)`,
+			ok: true, want: "the target serves no /debug/pprof on :8080 (HTTP 404)"},
+		{name: "reworded refused", reason: testPprofRefused,
+			ok: true, want: "nothing in the target accepted a connection to its pprof endpoint on :8080"},
+		{name: "reset reported by curl", reason: `PID 7: failed to fetch CPU profile: failed to nsenter+curl "http://127.0.0.1:8080/debug/pprof/profile?seconds=15" error error getting response: Received HTTP/0.9 when not allowed: exit status 1`,
+			ok: true, want: "the target reset the connection to its pprof endpoint on :8080 without answering — that port does not serve /debug/pprof over HTTP"},
+		// The port was not detected, so the profiler tried 8080: what 8080
+		// answered is the reason, not the failed detection.
+		{name: "guessed port refused", reason: "PID 7: could not detect the listening port (no listening port found for PID), so tried the default :8080: failed to fetch CPU profile: nothing listening on :8080",
+			ok: true, want: "nothing in the target accepted a connection to its pprof endpoint on :8080"},
+		{name: "guessed port refused, ss failed", reason: "PID 7: could not detect the listening port (failed to run ss: exit status 127), so tried the default :8080: failed to fetch CPU profile: nothing listening on :8080",
+			ok: true, want: "nothing in the target accepted a connection to its pprof endpoint on :8080"},
+		{name: "guessed port 404", reason: "PID 7: could not detect the listening port (no listening port found for PID), so tried the default :8080: failed to fetch CPU profile: no /debug/pprof handler on :8080 (is net/http/pprof registered?)",
+			ok: true, want: "the target serves no /debug/pprof on :8080 (HTTP 404)"},
+
+		// Several ports or processes: one port's answer does not speak for
+		// the others.
+		{name: "every port 404", reason: testPprofAllPorts,
+			ok: true, want: "the profiler could not read /debug/pprof on any port it tried (:8080, :9090)"},
+		{name: "ports fail differently", reason: `PID 7: none of the listening ports serves /debug/pprof: the pprof endpoint on :8000 requires authentication; ` +
+			`failed to nsenter+curl "http://127.0.0.1:50051/debug/pprof/" error error getting response: Received HTTP/0.9 when not allowed: exit status 1; ` +
+			`no /debug/pprof handler on :9090 (is net/http/pprof registered?)`,
+			ok: true, want: "the profiler could not read /debug/pprof on any port it tried (:8000, :50051, :9090)"},
+		{name: "one port 404, another 500", reason: `PID 7: none of the listening ports serves /debug/pprof: no /debug/pprof handler on :8080 (is net/http/pprof registered?); ` +
+			`failed to nsenter+curl "http://127.0.0.1:9090/debug/pprof/" error curl: (22) The requested URL returned error: 500: exit status 22`,
+			ok: true, want: "the profiler could not read /debug/pprof on any port it tried (:8080, :9090)"},
+		{name: "processes fail differently", reason: "PID 7: failed to fetch CPU profile: no /debug/pprof handler on :8080 (is net/http/pprof registered?); PID 12: failed to fetch CPU profile: nothing listening on :9090",
+			ok: true, want: "the profiler could not read /debug/pprof on any port it tried (:8080, :9090)"},
+		{name: "processes fail alike on one port", reason: "PID 7: failed to fetch CPU profile: the pprof endpoint on :8080 requires authentication; PID 12: failed to fetch CPU profile: the pprof endpoint on :8080 requires authentication",
+			ok: true, want: "the pprof endpoint on :8080 requires authentication"},
+
 		{name: "unrelated", reason: "no PIDs found for container ID: abc"},
+		{name: "refused elsewhere", reason: "failed to reach the container runtime: dial unix /run/containerd/containerd.sock: connect: connection refused"},
 		{name: "500 is not an endpoint problem", reason: `failed to nsenter+wget "http://127.0.0.1:8080/debug/pprof/profile" error wget: server returned error: HTTP/1.1 500 Internal Server Error`},
+		{name: "500 reported by curl", reason: `PID 7: failed to fetch CPU profile: failed to nsenter+curl "http://127.0.0.1:8080/debug/pprof/profile?seconds=15" error curl: (22) The requested URL returned error: 500: exit status 22`},
+		{name: "500 on every port", reason: `PID 7: none of the listening ports serves /debug/pprof: ` +
+			`failed to nsenter+curl "http://127.0.0.1:8080/debug/pprof/" error curl: (22) The requested URL returned error: 500: exit status 22; ` +
+			`failed to nsenter+curl "http://127.0.0.1:9090/debug/pprof/" error curl: (22) The requested URL returned error: 500: exit status 22`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -510,10 +565,12 @@ func TestClassifyPprofFailure(t *testing.T) {
 	}
 }
 
-func goPprofLogs(bpfLog string) func(string) string {
+// goPprofLogs fails a pprof run with pprofReason and answers a bpf one with
+// bpfLog.
+func goPprofLogs(pprofReason, bpfLog string) func(string) string {
 	return func(tool string) string {
 		if tool == string(ToolPprof) {
-			return errorLine(testPprof401)
+			return errorLine(pprofReason)
 		}
 		return bpfLog
 	}
@@ -523,7 +580,7 @@ func goPprofLogs(bpfLog string) func(string) string {
 // sits behind auth is retaken with eBPF sampling, and the result says so.
 func TestProfile_GoCPUFallsBackToBpf(t *testing.T) {
 	cs := fake.NewClientset(profileTarget()...)
-	sim := &debuggerSim{logs: goPprofLogs(resultLine("/tmp/agent-flamegraph-7-1.svg.gz"))}
+	sim := &debuggerSim{logs: goPprofLogs(testPprof401, resultLine("/tmp/agent-flamegraph-7-1.svg.gz"))}
 	sim.install(cs)
 	h := newRunHandler(t, cs, "<svg/>")
 
@@ -560,6 +617,41 @@ func TestProfile_GoCPUFallsBackToBpf(t *testing.T) {
 	}
 }
 
+// TestProfile_GoCPUFallsBackToBpf_RewordedErrors — the fallback also runs
+// when the profiler explains the endpoint failure in its own words.
+func TestProfile_GoCPUFallsBackToBpf_RewordedErrors(t *testing.T) {
+	cases := []struct {
+		name, reason, want string
+	}{
+		{"401 or 403", testPprofDenied, "the pprof endpoint on :6060 requires authentication"},
+		{"404", testPprofNoHandler, "the target serves no /debug/pprof on :8080 (HTTP 404)"},
+		{"refused", testPprofRefused, "nothing in the target accepted a connection to its pprof endpoint on :8080"},
+		{"404 on every port", testPprofAllPorts, "the profiler could not read /debug/pprof on any port it tried (:8080, :9090)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset(profileTarget()...)
+			sim := &debuggerSim{logs: goPprofLogs(tc.reason, resultLine("/tmp/agent-flamegraph-7-1.svg.gz"))}
+			sim.install(cs)
+			h := newRunHandler(t, cs, "<svg/>")
+
+			res, err := h.Profile(context.Background(), ProfileRequest{
+				Name: "cart-0", Namespace: "shop", Seconds: 10, Lang: LangGo,
+				ProfileType: ProfileCPU, OutputType: OutputFlameGraph,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sim.created) != 2 || sim.tool != string(ToolBpf) {
+				t.Fatalf("debugger pods created = %d, last tool = %s; want 2, bpf", len(sim.created), sim.tool)
+			}
+			if res.ProfileTool != "bpf" || res.FallbackFrom != "pprof" || res.FallbackReason != tc.want {
+				t.Errorf("result = %+v; want fallback reason %q", res, tc.want)
+			}
+		})
+	}
+}
+
 // TestProfile_GoPprofEndpointErrors covers the endpoint failures that are
 // not retried: a heap profile (no eBPF equivalent), a tool the caller named,
 // and a fallback that fails itself. Each must read as an endpoint problem,
@@ -568,6 +660,7 @@ func TestProfile_GoPprofEndpointErrors(t *testing.T) {
 	cases := []struct {
 		name      string
 		req       ProfileRequest
+		reason    string // the pprof run's error; testPprof401 when empty
 		bpfLog    string
 		wantRuns  int
 		wantErr   string
@@ -580,6 +673,15 @@ func TestProfile_GoPprofEndpointErrors(t *testing.T) {
 			wantErr: "pod_profiler: the pprof endpoint on :6060 requires authentication (HTTP 401); " +
 				"a Go heap profile can only be read from that endpoint",
 			wantNotIn: "wget",
+		},
+		{
+			name:     "heap profile, reworded 401 or 403",
+			req:      ProfileRequest{ProfileType: ProfileMemory, OutputType: OutputFlameGraph},
+			reason:   "PID 7: failed to fetch heap profile: the pprof endpoint on :6060 requires authentication",
+			wantRuns: 1,
+			wantErr: "pod_profiler: the pprof endpoint on :6060 requires authentication; " +
+				"a Go heap profile can only be read from that endpoint",
+			wantNotIn: "HTTP 40",
 		},
 		{
 			name:     "caller named pprof",
@@ -599,7 +701,7 @@ func TestProfile_GoPprofEndpointErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewClientset(profileTarget()...)
-			sim := &debuggerSim{logs: goPprofLogs(tc.bpfLog)}
+			sim := &debuggerSim{logs: goPprofLogs(cmp.Or(tc.reason, testPprof401), tc.bpfLog)}
 			sim.install(cs)
 			h := newRunHandler(t, cs, "")
 			req := tc.req
