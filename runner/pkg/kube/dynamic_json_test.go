@@ -36,6 +36,9 @@ func TestGetResourceJSON_MatchesTheMapEncoding(t *testing.T) {
 		"containers": []any{map[string]any{"name": "web", "imagePullPolicy": "Always"}},
 	}
 	pod.Object["metadata"].(map[string]any)["annotations"] = map[string]any{"a&b": "<x>"}
+	// Built once: newPod stamps the current second, so a pod built per client
+	// could differ between the two encodings.
+	db := newPod("db-0", "data")
 
 	cases := []GetParams{
 		{Version: "v1", ResourceType: "pods"},
@@ -45,7 +48,7 @@ func TestGetResourceJSON_MatchesTheMapEncoding(t *testing.T) {
 	}
 	for _, p := range cases {
 		t.Run(p.ResourceType+"/"+p.Namespace, func(t *testing.T) {
-			c := newFakeDynamic(t, pod.DeepCopy(), secret.DeepCopy(), newPod("db-0", "data"))
+			c := newFakeDynamic(t, pod.DeepCopy(), secret.DeepCopy(), db.DeepCopy())
 			old, err := c.GetResource(context.Background(), p)
 			if err != nil {
 				t.Fatal(err)
@@ -54,7 +57,7 @@ func TestGetResourceJSON_MatchesTheMapEncoding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := newFakeDynamic(t, pod.DeepCopy(), secret.DeepCopy(), newPod("db-0", "data")).GetResourceJSON(context.Background(), p)
+			got, err := newFakeDynamic(t, pod.DeepCopy(), secret.DeepCopy(), db.DeepCopy()).GetResourceJSON(context.Background(), p)
 			if err != nil {
 				t.Fatal(err)
 			}
